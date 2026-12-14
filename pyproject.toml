@@ -16,7 +16,8 @@ dev = ["pytest"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-maiblur = ["layouts/*.json", "assets/glyphs/*/*.png", "assets/ranks/*.png"]
+maiblur = ["layouts/*.json", "assets/glyphs/*/*.png", "assets/glyphs/*/calib.json",
+           "assets/ranks/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -46,6 +46,24 @@ P_RANK_MISMATCH = 0.5      # rank logo read as a different rank than rank_for(ac
 P_RANK_UNREAD = 0.9        # rank logo matched no template well enough
 P_DXMAX = 0.5              # dx_score_max != 3 * total notes of the table
 P_BADGE = 0.7              # combo badge lit/unlit disagrees with the derived combo
+P_EXTRA = 0.97             # a field had glyphs that are not part of the parsed value
+P_INCOMPLETE = 0.97        # a font used for the frame lacks some digits (once per frame)
+P_IMPLAUSIBLE = 0.6        # an optional value (rating, DX, track total, prev DX) was
+                           # unreadable, implausible or doubtful and is returned as None
+P_TRACK_MISMATCH = 0.5     # main-screen track number != sub-monitor "TRACK n/m"
+# A value containing a glyph below this confidence (glyphs.glyph_confidence) is doubtful:
+# a required value raises ReadError, an optional one becomes None (with P_IMPLAUSIBLE).
+GLYPH_FLOOR = 0.8
+# Recommended SongRecord.confidence threshold for Task 9 (see the Task 7 report).
+CONFIDENCE_OK = 0.9
+RATING_RANGE = (1000, 17999)
+# Fonts whose glyph hole counts agree with the matched template for >= 97% of correct
+# held-out reads; elsewhere (thin / small digits) the hole check is too noisy to use.
+# result_rating agrees only 84% of the time, but without the check a missing 6 or 8 is
+# read as the other at ~0.96, so its correct reads pay x0.9 now and then instead.
+# (sub_track is left out: its hole counts tell an unseen digit apart only 12% of the time.)
+TOPOLOGY_FONTS = {"result_achievement", "result_dx", "result_fastlate", "result_rating",
+                  "intro_level", "intro_track"}
 RANK_MIN_SCORE = 0.6
 DIGITS = "0123456789"
 
@@ -221,8 +239,12 @@ def clean(mask: np.ndarray) -> np.ndarray:
 
 def field_mask(frame: np.ndarray, layout: Layout, name: str,
                off: Offset = NO_OFFSET) -> np.ndarray:
+    return field_mask_img(crop(frame, region(layout, FIELDS[name].region, off)), name)
+
+
+def field_mask_img(img: np.ndarray, name: str) -> np.ndarray:
+    """Ink mask of an image that is already cropped to field `name`."""
     f = FIELDS[name]
-    img = crop(frame, region(layout, f.region, off))
     if img.size == 0:
         return np.zeros((1, 1), np.uint8)
     if f.up > 1:
@@ -250,29 +272,38 @@ def from_first_tall(items: list, box=lambda it: it) -> list:
 
 @lru_cache(maxsize=None)
 def _reader(font: str, root: str = str(GLYPH_ROOT)) -> GlyphReader:
-    return GlyphReader(Path(root) / font)
+    return GlyphReader(Path(root) / font, topology=font in TOPOLOGY_FONTS)
 
 
 class _Ctx:
-    """Collects glyph confidences while reading one frame."""
+    """Collects the confidences of the glyphs that make up the values read from one frame,
+    plus penalty factors (failed cross-checks, extra glyphs, incomplete fonts)."""
 
     def __init__(self, glyph_root: Path):
         self.root = str(glyph_root)
         self.scores: list[float] = []
         self.penalty = 1.0
+        self.notes: list[str] = []   # why the confidence was lowered (debugging/report)
+        self._incomplete: set[str] = set()
+
+    def penalize(self, factor: float, why: str) -> None:
+        if factor < 1.0:
+            self.penalty *= factor
+            self.notes.append(f"{why} x{factor}")
 
     def read(self, mask: np.ndarray, font: str, charset: str, pitch: float | None = None,
              cluster: bool = True) -> list[tuple[str, float, tuple]]:
-        res = _reader(font, self.root).read_glyphs(mask, charset, pitch)
+        reader = _reader(font, self.root)
+        res = reader.read_glyphs(mask, charset, pitch)
         if cluster:
             res = main_cluster(res, box=_box)
         if font == "intro_level":
             res = from_first_tall(res, box=_box)
-        self.scores.extend(s for _, s, _ in res)
+        if reader.missing(charset.translate({ord(c): None for c in ".%/+"})):
+            if not self._incomplete:
+                self.penalize(P_INCOMPLETE, f"font {font} lacks {reader.missing(DIGITS)}")
+            self._incomplete.add(font)
         return res
-
-    def text(self, mask: np.ndarray, font: str, charset: str, pitch: float | None = None) -> str:
-        return "".join(c for c, _, _ in self.read(mask, font, charset, pitch))
 
     def field(self, frame: np.ndarray, layout: Layout, name: str, charset: str,
               off: Offset = NO_OFFSET) -> list[tuple[str, float, tuple]]:
@@ -280,9 +311,21 @@ class _Ctx:
         return self.read(field_mask(frame, layout, name, off), f.font, charset, f.pitch,
                          f.cluster)
 
-    def field_text(self, frame: np.ndarray, layout: Layout, name: str, charset: str,
-                   off: Offset = NO_OFFSET) -> str:
-        return "".join(c for c, _, _ in self.field(frame, layout, name, charset, off))
+    def accept(self, value_scores: list[float], n_extra: int = 0, what: str = "") -> bool:
+        """Score a parsed value by its own glyphs.  False (nothing recorded) when a glyph
+        is below GLYPH_FLOOR - the caller then treats the value as unreadable."""
+        if not value_scores or min(value_scores) < GLYPH_FLOOR:
+            self.notes.append(f"{what}: doubtful glyph" if value_scores else f"{what}: empty")
+            return False
+        self.scores.extend(value_scores)
+        if min(value_scores) < 1.0:
+            self.notes.append(f"{what}: min glyph {min(value_scores):.3f}")
+        if n_extra:
+            self.penalize(P_EXTRA, f"{what}: {n_extra} extra glyph(s)")
+        return True
+
+    def optional_missing(self, what: str) -> None:
+        self.penalize(P_IMPLAUSIBLE, f"{what} -> None")
 
     @property
     def confidence(self) -> float:
@@ -294,13 +337,17 @@ class _Ctx:
 _ACH = re.compile(r"(\d{1,3})\.(\d{4})")
 
 
-def parse_achievement(text: str) -> float | None:
-    """'101.0000%' -> 101.0; None when no 'N.NNNN' or out of 0..101."""
-    m = _ACH.search(re.sub(r"\.+", ".", text))  # a faint dot can fall apart in two
+def _ach_value(m: re.Match | None) -> float | None:
     if not m:
         return None
     v = round(float(f"{m.group(1)}.{m.group(2)}"), 4)
     return v if 0.0 <= v <= 101.0 else None
+
+
+def parse_achievement(text: str) -> float | None:
+    """'101.0000%' -> 101.0; None when no 'N.NNNN' or out of 0..101.  A run of dots counts
+    as one (a faint dot can fall apart in two)."""
+    return _ach_value(_ACH.search(re.sub(r"\.+", ".", text)))
 
 
 def parse_prev_achievement(text: str) -> float | None:
@@ -309,21 +356,44 @@ def parse_prev_achievement(text: str) -> float | None:
     return None if v is None or v == 0.0 else v
 
 
-def leading_digits(res: list[tuple[str, float, tuple]]) -> str:
-    """Digits up to the first non-digit or clearly shorter glyph (e.g. a broken "/")."""
+Glyphs = list[tuple[str, float, tuple]]
+
+
+def match_glyphs(res: Glyphs, pattern: re.Pattern | str, allowed: str = ""
+                 ) -> tuple[re.Match | None, list[float], int]:
+    """Search `pattern` in the glyph string (runs of "." collapsed into one glyph) ->
+    (match, confidences of the digit glyphs inside the match, number of glyphs outside it
+    that are not in `allowed`).  Separators (".", "+") are told apart from digits by their
+    height, not their shape, and the pattern already pins where they go, so their template
+    score is no evidence about the value (a clean "." can score < 0.5 on a video frame)."""
+    chars: list[str] = []
+    groups: list[list[int]] = []
+    for i, (c, _, _) in enumerate(res):
+        if c == "." and chars and chars[-1] == ".":
+            groups[-1].append(i)
+        else:
+            chars.append(c)
+            groups.append([i])
+    m = re.search(pattern, "".join(chars))
+    if not m:
+        return None, [], 0
+    inside = range(m.start(), m.end())
+    scores = [res[groups[k][0]][1] for k in inside if chars[k].isdigit()]
+    extra = sum(1 for k, c in enumerate(chars) if k not in inside and c not in allowed)
+    return m, scores, extra
+
+
+def leading_digits(res: Glyphs) -> Glyphs:
+    """Glyphs up to the first non-digit or clearly shorter glyph (e.g. a broken "/")."""
     if not res:
-        return ""
+        return []
     max_h = max(b[3] for _, _, b in res)
-    out = ""
-    for c, _, b in res:
-        if not c.isdigit() or b[3] < 0.75 * max_h:
+    out = []
+    for g in res:
+        if not g[0].isdigit() or g[2][3] < 0.75 * max_h:
             break
-        out += c
+        out.append(g)
     return out
-
-
-def _int(text: str) -> int | None:
-    return int(text) if text.isdigit() else None
 
 
 # ---------------------------------------------------------------- result screen
@@ -373,10 +443,11 @@ def read_table(frame: np.ndarray, layout: Layout, ctx: _Ctx) -> tuple[Judgements
         if _slashed(cell):
             rows[row][col] = None
             continue
-        v = _int(ctx.text(clean(TABLE_INK(cell)), TABLE_FONT, DIGITS, TABLE_PITCH))
-        if v is None:
-            raise ReadError(f"judgement cell {row}/{col} unreadable")
-        rows[row][col] = v
+        res = ctx.read(clean(TABLE_INK(cell)), TABLE_FONT, DIGITS, TABLE_PITCH)
+        m, sc, extra = match_glyphs(res, r"^\d+$")
+        if not m or not ctx.accept(sc, extra, f"cell {row}/{col}"):
+            raise ReadError(f"judgement cell {row}/{col} unreadable or doubtful")
+        rows[row][col] = int(m.group())
     return Judgements(rows), dy
 
 
@@ -440,40 +511,67 @@ def reconcile_rank(read: str | None, achievement: float) -> tuple[str, float]:
     return expected, (1.0 if read == expected else P_RANK_MISMATCH)
 
 
+def read_achievement_scored(frame: np.ndarray, layout: Layout,
+                           glyph_root: Path = GLYPH_ROOT) -> tuple[float, float]:
+    """The result-screen achievement alone (also readable while it counts up) ->
+    (value, confidence); ReadError when unreadable or doubtful."""
+    ctx = _Ctx(glyph_root)
+    ach = _read_achievement(frame, layout, ctx,
+                            main_offset(frame, layout, "main.result_anchor"))
+    return ach, ctx.confidence
+
+
+def _read_achievement(frame, layout, ctx: _Ctx, off: Offset) -> float:
+    res = ctx.field(frame, layout, "result_achievement", DIGITS + ".%", off)
+    m, sc, extra = match_glyphs(res, _ACH, allowed="%")
+    ach = _ach_value(m)
+    if ach is None or not ctx.accept(sc, extra, "achievement"):
+        raise ReadError("achievement unreadable or doubtful")
+    return ach
+
+
+def _read_int(ctx: _Ctx, res: Glyphs, what: str) -> int | None:
+    """All glyphs of a field as one integer (None if not all digits or doubtful)."""
+    m, sc, extra = match_glyphs(res, r"^\d+$")
+    return int(m.group()) if m and ctx.accept(sc, extra, what) else None
+
+
 def read_result_scored(frame: np.ndarray, layout: Layout,
                        glyph_root: Path = GLYPH_ROOT,
                        rank_root: Path = RANK_ROOT) -> tuple[ResultInfo, float]:
     ctx = _Ctx(glyph_root)
     off = main_offset(frame, layout, "main.result_anchor")
-
-    ach = parse_achievement(ctx.field_text(frame, layout, "result_achievement", DIGITS + ".%", off))
-    if ach is None:
-        raise ReadError("achievement unreadable")
-
+    ach = _read_achievement(frame, layout, ctx, off)
     judgements, dy = read_table(frame, layout, ctx)
 
     fl = {}
     for k in ("fast", "late"):
-        fl[k] = _int(ctx.field_text(frame, layout, f"result_{k}", DIGITS, (0.0, dy)))
+        fl[k] = _read_int(ctx, ctx.field(frame, layout, f"result_{k}", DIGITS, (0.0, dy)), k)
         if fl[k] is None:
-            raise ReadError(f"{k} unreadable")
+            raise ReadError(f"{k} unreadable or doubtful")
 
-    # DX score: the panel slides in last; unreadable -> None (lower confidence)
-    m = re.search(r"(\d+)/(\d+)", ctx.field_text(frame, layout, "result_dx", DIGITS + "/", off))
+    # DX score: the panel slides in last; unreadable / inconsistent -> None (lower confidence)
+    res = ctx.field(frame, layout, "result_dx", DIGITS + "/", off)
+    m, sc, extra = match_glyphs(res, r"(\d+)/(\d+)")
     dx = dx_max = None
-    if m:
+    if m and ctx.accept(sc, extra, "dx"):
         dx, dx_max = int(m.group(1)), int(m.group(2))
-    if dx is None or dx_max != 3 * total_notes(judgements) or dx > dx_max:
-        ctx.penalty *= P_DXMAX
+        if dx_max != 3 * total_notes(judgements) or dx > dx_max:
+            ctx.penalize(P_DXMAX, "dx_max != 3 x notes")
+    else:
+        ctx.optional_missing("dx")
 
-    rating = _int(ctx.field_text(frame, layout, "result_rating", DIGITS, off))
+    rating = _read_int(ctx, ctx.field(frame, layout, "result_rating", DIGITS, off), "rating")
+    if rating is None or not RATING_RANGE[0] <= rating <= RATING_RANGE[1]:
+        rating = None
+        ctx.optional_missing("rating")
 
     rank, factor = reconcile_rank(read_rank(frame, layout, off, rank_root)[0], ach)
-    ctx.penalty *= factor
+    ctx.penalize(factor, "rank logo disagrees / unreadable")
 
     combo = combo_for(judgements, dx, dx_max)
     if badge_lit(frame, layout, off) != (combo is not None):
-        ctx.penalty *= P_BADGE
+        ctx.penalize(P_BADGE, "combo badge disagrees")
 
     info = ResultInfo(achievement=ach, rank=rank, combo=combo, judgements=judgements,
                       fast=fl["fast"], late=fl["late"], dx_score=dx, dx_score_max=dx_max,
@@ -500,35 +598,49 @@ def read_intro_scored(frame: np.ndarray, layout: Layout,
     ctx = _Ctx(glyph_root)
     off = main_offset(frame, layout, "main.intro_anchor")
 
-    track = _int(ctx.field_text(frame, layout, "intro_track", DIGITS, off))
+    track = _read_int(ctx, ctx.field(frame, layout, "intro_track", DIGITS, off), "track")
     # sub monitor "TRACK n/m": the thin "/" may fall apart, so use the first and last glyph
-    sub = [c for c, _, _ in ctx.field(frame, layout, "sub_track", DIGITS + "/")]
-    sub_ok = len(sub) >= 2 and sub[0].isdigit() and sub[-1].isdigit()
-    track_total = int(sub[-1]) if sub_ok else None
+    sub = ctx.field(frame, layout, "sub_track", DIGITS + "/")
+    sub_ok = (len(sub) >= 2 and sub[0][0].isdigit() and sub[-1][0].isdigit()
+              and ctx.accept([sub[0][1], sub[-1][1]], 0, "sub track"))
+    track_total = int(sub[-1][0]) if sub_ok else None
     if track is None and sub_ok:
-        track = int(sub[0])
+        track = int(sub[0][0])
     if track is None:
-        raise ReadError("track number unreadable")
-    if sub_ok and int(sub[0]) != track:
-        ctx.penalty *= 0.5
+        raise ReadError("track number unreadable or doubtful")
+    if not sub_ok:
+        ctx.optional_missing("track_total")
+    elif int(sub[0][0]) != track or track_total < track:
+        ctx.penalize(P_TRACK_MISMATCH, "sub-monitor track disagrees")
 
     rect = region(layout, "main.intro_card_border", off)
     px = crop(frame, rect).reshape(-1, 3)
     difficulty = classify_difficulty(tuple(int(v) for v in np.median(px, axis=0)))
 
     lv = ctx.field(frame, layout, "intro_level", DIGITS + "+", off)
-    level = "".join(c for c, _, _ in lv)
-    if not re.fullmatch(r"\d{1,2}\+?", level):
-        raise ReadError(f"level unreadable: {level!r}")
+    m, sc, extra = match_glyphs(lv, r"^\d{1,2}\+?$")
+    if not m or not ctx.accept(sc, extra, "level"):
+        raise ReadError(f"level unreadable or doubtful: {''.join(c for c, _, _ in lv)!r}")
+    level = m.group()
 
-    prev_ach = parse_prev_achievement(
-        ctx.field_text(frame, layout, "intro_prev_ach", DIGITS + ".%", off))
-    prev_rank = prev_dx = None
+    # previous record: "0.0000%" or an empty plate = never played -> None (no penalty);
+    # ink that does not read as a plausible record -> None with a penalty
+    res = ctx.field(frame, layout, "intro_prev_ach", DIGITS + ".%", off)
+    m, sc, extra = match_glyphs(res, _ACH, allowed="%")
+    v = _ach_value(m)
+    prev_ach = prev_rank = prev_dx = None
+    if v is not None and ctx.accept(sc, extra, "prev_achievement"):
+        prev_ach = v if v > 0.0 else None
+    elif res:
+        ctx.optional_missing("prev_achievement")
     if prev_ach is not None:
         prev_rank = rank_for(prev_ach)
         # "1234/ 2345": the numerator is the leading run of digits
         lead = leading_digits(ctx.field(frame, layout, "intro_prev_dx", DIGITS + "/", off))
-        prev_dx = int(lead) if lead else None
+        if lead and ctx.accept([g[1] for g in lead], 0, "prev_dx_score"):
+            prev_dx = int("".join(g[0] for g in lead))
+        else:
+            ctx.optional_missing("prev_dx_score")
 
     info = IntroInfo(track=track, track_total=track_total, difficulty=difficulty, level=level,
                      chart_type=chart_type(frame, layout, off), prev_achievement=prev_ach,

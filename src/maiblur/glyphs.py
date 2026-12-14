@@ -13,6 +13,7 @@ optional variants ``3_1.png``).  They are built from labelled fixtures by
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -177,14 +178,71 @@ def main_cluster(items: list, box=lambda it: it, gap_rel: float = 0.6,
     return max(runs, key=len)
 
 
+def _score(canvas: np.ndarray, template: np.ndarray) -> float:
+    padded = cv2.copyMakeBorder(_prep(canvas), SHIFT, SHIFT, SHIFT, SHIFT,
+                                cv2.BORDER_CONSTANT, value=0)
+    return float(cv2.matchTemplate(padded, _prep(template), cv2.TM_CCOEFF_NORMED).max())
+
+
+def calibrate(samples: dict[str, list[np.ndarray]]) -> dict:
+    """Leave-one-out match scores of the digit samples against their own character's
+    template averaged without them -> {"score_floor": ..., "n": ...}.  The floor (2nd
+    percentile - 0.01) is what a correct read of this font scores at worst; an unseen
+    character matched to a look-alike template usually scores below it."""
+    loo = []
+    for ch, canvases in samples.items():
+        if not ch.isdigit() or len(canvases) < 2:
+            continue
+        total = np.sum(np.stack(canvases), axis=0)
+        for c in canvases:
+            loo.append(_score(c, (total - c) / (len(canvases) - 1)))
+    if len(loo) < 5:
+        return {"score_floor": None, "n": len(loo)}
+    floor = float(np.clip(np.percentile(loo, 2) - 0.01, 0.8, 0.99))
+    return {"score_floor": round(floor, 4), "n": len(loo)}
+
+
 def save_templates(samples: dict[str, list[np.ndarray]], font_dir: Path) -> None:
-    """Average each character's canvases into one template PNG."""
+    """Average each character's canvases into one template PNG, and write the font's
+    calibration (calib.json, see calibrate)."""
     font_dir = Path(font_dir)
     font_dir.mkdir(parents=True, exist_ok=True)
     for ch, canvases in samples.items():
         mean = np.mean(np.stack(canvases), axis=0)
         cv2.imwrite(str(font_dir / f"{char_to_name(ch)}.png"),
                     np.clip(mean * 255 + 0.5, 0, 255).astype(np.uint8))
+    (font_dir / "calib.json").write_text(json.dumps(calibrate(samples)) + "\n",
+                                         encoding="utf-8")
+
+
+P_TOPOLOGY = 0.9     # glyph and matched template differ in their number of holes
+P_LOW_SCORE = 0.95   # match score below the font's calibrated floor (calib.json)
+P_NO_TOPOLOGY = 0.75  # ... and no template of the charset has the glyph's hole count
+                      # (e.g. an 8 in a font without "8"): below readers.GLYPH_FLOOR
+
+
+def holes(canvas: np.ndarray) -> int:
+    """Number of enclosed background regions (counters) of a 0..1 glyph canvas."""
+    m = (canvas > 0.5).astype(np.uint8)
+    bg = np.pad(1 - m, 1, constant_values=1)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bg, connectivity=4)
+    return sum(1 for i in range(1, n) if i != labels[0, 0] and stats[i, cv2.CC_STAT_AREA] >= 6)
+
+
+def glyph_confidence(score: float, margin: float, same_holes: bool = True,
+                     any_holes: bool = True) -> float:
+    """Per-glyph confidence in 0..1: match score plus the margin to the runner-up char,
+    times P_TOPOLOGY when the glyph's hole count differs from the matched template's.
+
+    A glyph whose true character has no template (a digit the font never saw) still finds
+    a fairly similar template (score ~0.8-0.95), but usually several about equally similar
+    ones (small margin), and often one of a different topology (e.g. an unseen 8 read as
+    6).  Calibration on the fixtures (templates held out by source): see the Task 7
+    report and readers.GLYPH_FLOOR / readers.CONFIDENCE_OK."""
+    q = min(1.0, max(0.0, score + margin))
+    if not same_holes:
+        q *= P_TOPOLOGY if any_holes else P_NO_TOPOLOGY
+    return float(q)
 
 
 def _prep(canvas: np.ndarray) -> np.ndarray:
@@ -192,46 +250,75 @@ def _prep(canvas: np.ndarray) -> np.ndarray:
 
 
 class GlyphReader:
-    def __init__(self, font_dir: Path):
+    def __init__(self, font_dir: Path, topology: bool = True):
+        """`topology`: lower the confidence of a glyph whose hole count differs from the
+        matched template's (off for fonts whose thin strokes make hole counts noisy)."""
         self.font_dir = Path(font_dir)
+        self.topology = topology
         self.templates: list[tuple[str, np.ndarray]] = []
+        self._holes: dict[str, int] = {}
         for p in sorted(self.font_dir.glob("*.png")):
             t = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
             if t is None or t.shape != (CANVAS_H, CANVAS_W):
                 raise ValueError(f"bad glyph template {p}")
             self.templates.append((name_to_char(p.stem), _prep(t.astype(np.float32) / 255)))
+            self._holes.setdefault(name_to_char(p.stem), holes(t.astype(np.float32) / 255))
         self.chars = "".join(sorted({c for c, _ in self.templates}))
+        calib = self.font_dir / "calib.json"
+        self.score_floor: float | None = (
+            json.loads(calib.read_text(encoding="utf-8")).get("score_floor")
+            if calib.is_file() else None)
 
-    def match(self, glyph: Glyph, charset: str) -> tuple[str, float]:
-        """Best (char, score) among the templates in charset; ("", 0.0) when the glyph's size
-        rules out every candidate (a small mark where only digits are allowed)."""
+    def missing(self, charset: str) -> str:
+        """Characters of charset this font has no template for (a glyph of one of these
+        can only be misread as something else)."""
+        return "".join(c for c in charset if c not in self.chars)
+
+    def match(self, glyph: Glyph, charset: str) -> tuple[str, float, float]:
+        """(best char, its score, margin to the best *other* char); ("", 0.0, 0.0) when the
+        glyph's size rules out every candidate (a small mark where only digits are allowed).
+        With a single candidate the margin is the score itself."""
         small = glyph.rel_h < SMALL_REL_H
         charset = "".join(c for c in charset if (c in SMALL_CHARS) == small)
         padded = cv2.copyMakeBorder(_prep(glyph.canvas), SHIFT, SHIFT, SHIFT, SHIFT,
                                     cv2.BORDER_CONSTANT, value=0)
-        best, best_s = "", -1.0
+        per_char: dict[str, float] = {}
         for ch, t in self.templates:
             if ch not in charset:
                 continue
             s = float(cv2.matchTemplate(padded, t, cv2.TM_CCOEFF_NORMED).max())
-            if s > best_s:
-                best, best_s = ch, s
-        return best, max(best_s, 0.0)
+            per_char[ch] = max(per_char.get(ch, -1.0), s)
+        if not per_char:
+            return "", 0.0, 0.0
+        ranked = sorted(per_char.items(), key=lambda kv: -kv[1])
+        best, s1 = ranked[0]
+        s2 = max(ranked[1][1], 0.0) if len(ranked) > 1 else 0.0
+        return best, max(s1, 0.0), max(s1, 0.0) - s2
 
     def read_glyphs(self, img: np.ndarray, charset: str = "0123456789.%",
                     pitch: float | None = None
                     ) -> list[tuple[str, float, tuple[int, int, int, int]]]:
-        """[(char, score, (x, y, w, h))] for every glyph found, left to right."""
+        """[(char, confidence, (x, y, w, h))] for every glyph found, left to right; the
+        confidence is glyph_confidence(score, margin, same hole count)."""
         out = []
         for g in segment(img, pitch=pitch):
-            ch, s = self.match(g, charset)
+            ch, s, m = self.match(g, charset)
             if ch:
-                out.append((ch, s, (g.x, g.y, g.w, g.h)))
+                if self.topology:
+                    h = holes(g.canvas)
+                    q = glyph_confidence(s, m, h == self._holes[ch],
+                                         any(self._holes[c] == h for c in charset
+                                             if c in self._holes))
+                else:
+                    q = glyph_confidence(s, m)
+                if self.score_floor is not None and s < self.score_floor:
+                    q *= P_LOW_SCORE
+                out.append((ch, q, (g.x, g.y, g.w, g.h)))
         return out
 
     def read(self, img: np.ndarray, charset: str = "0123456789.%",
              pitch: float | None = None) -> tuple[str, float]:
-        """(text, minimum per-glyph score); ("", 0.0) when there is no ink."""
+        """(text, minimum per-glyph confidence); ("", 0.0) when there is no ink."""
         res = self.read_glyphs(img, charset, pitch)
         if not res:
             return "", 0.0
