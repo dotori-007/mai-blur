@@ -1,0 +1,576 @@
+"""Read numbers from the track-intro and result screens (glyph template matching).
+
+Every location is a layout region (layouts/*.json, relative 0..1); every ink test is a colour
+rule, so the readers work at any capture resolution.  Fields and the colour rules:
+
+result (main)  achievement  big digits with a dark outline          -> dark pixels
+               rating       yellow digits in a dark box             -> yellow
+               dx           slate "1234/2345" on white (the coloured +/- diff is ignored)
+result (sub)   table        5x5 judgement table, coloured digits on white / pale-blue cells;
+                            a blue diagonal-slash cell means "not shown" -> None
+               fast / late  blue / red digits on white
+intro (main)   track        navy digit on white; level: white digits ("+" superscript) on
+                            purple; prev_ach: yellow on navy; prev_dx: white on navy
+intro (sub)    track        coloured "n/m" -> track_total
+
+Ranks: the intro screen's previous rank is derived from the previous achievement (rank_for);
+the result rank logo is matched against whole-logo templates (assets/ranks) only as a
+cross-check of the achievement - on disagreement rank_for wins and the confidence drops.
+Combo (FC/FC+/AP/AP+) is derived from the judgement table (+ DX score for AP+) and
+cross-checked against the combo badge being lit.
+
+The `*_scored` functions also return a confidence in 0..1 (minimum glyph match score times
+penalties for failed cross-checks) for `SongRecord.confidence`.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from .glyphs import GLYPH_ROOT, GlyphReader, main_cluster
+from .layout import Layout, Rect, crop, load_layout
+from .records import (JUDGEMENT_COLS, JUDGEMENT_ROWS, ChartType, IntroInfo, Judgements,
+                      ResultInfo, classify_difficulty, rank_for)
+
+RANK_ROOT = Path(__file__).parent / "assets" / "ranks"
+RANKS = ["SSS+", "SSS", "SS+", "SS", "S+", "S", "AAA", "AA", "A", "BBB", "BB", "B", "C", "D"]
+
+# Confidence penalties (multiplied into the glyph confidence).
+P_RANK_MISMATCH = 0.5      # rank logo read as a different rank than rank_for(achievement)
+P_RANK_UNREAD = 0.9        # rank logo matched no template well enough
+P_DXMAX = 0.5              # dx_score_max != 3 * total notes of the table
+P_BADGE = 0.7              # combo badge lit/unlit disagrees with the derived combo
+RANK_MIN_SCORE = 0.6
+DIGITS = "0123456789"
+
+
+class ReadError(ValueError):
+    """A required value could not be read from the frame."""
+
+
+# ---------------------------------------------------------------- ink rules
+
+def _hsv(bgr: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+
+
+def ink_dark(thr: int) -> Callable[[np.ndarray], np.ndarray]:
+    def f(bgr):
+        return np.where(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) < thr, 255, 0).astype(np.uint8)
+    return f
+
+
+def ink_outline(thr: int) -> Callable[[np.ndarray], np.ndarray]:
+    """Glyphs drawn with a dark outline (and dark-filled counters, e.g. the hole of a 9):
+    fill everything the outline encloses, then cut the dark counters back out, giving solid
+    glyph silhouettes that match far more robustly than thin outlines."""
+    def f(bgr):
+        dark = np.where(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) < thr, 255, 0).astype(np.uint8)
+        h, w = dark.shape
+        flood = np.pad(cv2.bitwise_not(dark), 1, constant_values=255)
+        ffmask = np.zeros((h + 4, w + 4), np.uint8)
+        cv2.floodFill(flood, ffmask, (0, 0), 128)
+        outside = flood[1:-1, 1:-1] == 128
+        solid = ~outside
+        # dark components not touching the outside region are counters (holes)
+        n, labels = cv2.connectedComponents(dark, connectivity=8)
+        near_out = cv2.dilate(outside.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        touching = np.unique(labels[near_out & (dark > 0)])
+        counters = (labels > 0) & ~np.isin(labels, touching)
+        return np.where(solid & ~counters, 255, 0).astype(np.uint8)
+    return f
+
+
+def ink_relative(frac: float = 0.45, up: int = 2, close: int = 2,
+                 min_contrast: float = 40) -> Callable[[np.ndarray], np.ndarray]:
+    """Coloured or grey ink on a white/pale cell: the weakest channel drops below the cell's
+    background by more than `frac` of the ink contrast.  The cell is upscaled `up` x and
+    closed so that thin, faint strokes stay connected.  Empty cells (contrast below
+    `min_contrast`) give an empty mask."""
+    def f(bgr):
+        if up > 1:
+            bgr = cv2.resize(bgr, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
+        mc = bgr.min(axis=2).astype(np.float32)
+        # the table's blue grid lines are not ink (no judgement colour is blue)
+        hsv = _hsv(bgr)
+        grid = (hsv[..., 0] >= 95) & (hsv[..., 0] <= 130) & (hsv[..., 1] > 80)
+        vals = mc[~grid]
+        if vals.size == 0:
+            return np.zeros(mc.shape, np.uint8)
+        bg, lo = float(np.median(vals)), float(np.percentile(vals, 1))
+        if bg - lo < min_contrast:
+            return np.zeros(mc.shape, np.uint8)
+        m = np.where((mc < bg - frac * (bg - lo)) & ~grid, 255, 0).astype(np.uint8)
+        if close:
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8))
+        return m
+    return f
+
+
+def ink_hsv(*boxes: tuple[int, int, int, int, int, int]) -> Callable[[np.ndarray], np.ndarray]:
+    """Union of HSV boxes (h_lo, h_hi, s_lo, s_hi, v_lo, v_hi), OpenCV ranges."""
+    def f(bgr):
+        hsv = _hsv(bgr)
+        m = np.zeros(bgr.shape[:2], np.uint8)
+        for h0, h1, s0, s1, v0, v1 in boxes:
+            m |= cv2.inRange(hsv, (h0, s0, v0), (h1, s1, v1))
+        return m
+    return f
+
+
+def ink_slate(bgr: np.ndarray) -> np.ndarray:
+    """Dark, weakly saturated ink (DX score digits); drops the yellow/red score diff."""
+    hsv = _hsv(bgr)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return np.where((gray < 200) & (hsv[..., 1] < 110), 255, 0).astype(np.uint8)
+
+
+@dataclass(frozen=True)
+class Field:
+    region: str
+    font: str
+    ink: Callable[[np.ndarray], np.ndarray]
+    up: int = 1                  # upscale the crop before the ink rule (small, tight text)
+    pitch: float | None = None   # glyph width / height, to split touching glyphs
+    vclose: int = 0              # vertical closing (px after upscaling): joins a broken "/"
+    cluster: bool = True         # keep only the main run of glyphs (see glyphs.main_cluster)
+
+
+YELLOW = (12, 40, 90, 255, 120, 255)
+PREV_YELLOW = (15, 40, 80, 255, 150, 255)
+FIELDS: dict[str, Field] = {
+    "result_achievement": Field("main.result_achievement", "result_achievement",
+                                ink_outline(115)),
+    "result_rating": Field("main.result_rating", "result_rating", ink_hsv(YELLOW)),
+    "result_dx": Field("main.result_dx", "result_dx", ink_slate),
+    "result_fast": Field("sub.result_fast", "result_fastlate", ink_hsv((92, 130, 40, 255, 60, 235))),
+    "result_late": Field("sub.result_late", "result_fastlate",
+                         ink_hsv((0, 12, 40, 255, 60, 235), (165, 179, 40, 255, 60, 235))),
+    "intro_track": Field("main.intro_track_num", "intro_track", ink_dark(120)),
+    "intro_level": Field("main.intro_level", "intro_level", ink_hsv((0, 179, 0, 45, 240, 255))),
+    "intro_prev_ach": Field("main.intro_prev_ach", "intro_prev", ink_hsv(PREV_YELLOW), up=3),
+    "intro_prev_dx": Field("main.intro_prev_dx", "intro_prev",
+                           ink_hsv((0, 179, 0, 100, 200, 255)), up=3, vclose=3),
+    "sub_track": Field("sub.track", "sub_track", ink_hsv((0, 179, 90, 255, 70, 255)), up=2,
+                       vclose=5, cluster=False),
+}
+TABLE_FONT = "result_table"
+TABLE_INK = ink_relative()
+TABLE_PITCH = 0.68     # table digit width / height, used to split touching digits
+HEADER_BLUE = (110, 128, 130, 255, 110, 230)  # judgement-table row-header column
+SLASH_BLUE = (100, 112, 150, 255, 180, 255)   # "not shown" cell: bright blue with a slash
+
+
+Offset = tuple[float, float]   # (dx, dy), frame-relative
+NO_OFFSET: Offset = (0.0, 0.0)
+NAVY = (100, 116, 170, 255, 80, 170)   # title bars (same as screens.NAVY)
+ANCHOR_MARGIN = 0.04                   # anchor search margin, fraction of the panel size
+
+
+def _shift(r: Rect, off: Offset) -> Rect:
+    return Rect(r.x + off[0], r.y + off[1], r.w, r.h)
+
+
+def region(layout: Layout, key: str, off: Offset = NO_OFFSET) -> Rect:
+    return _shift(layout.region(key), off)
+
+
+def main_offset(frame: np.ndarray, layout: Layout, anchor: str) -> Offset:
+    """Displacement of the main-screen content from the layout, measured on a navy title
+    bar (`anchor` region = the bar's nominal bounding box).  Captures differ by a few pixels
+    between recordings, which matters for the small number regions."""
+    a = layout.region(anchor)
+    mx, my = ANCHOR_MARGIN * layout.main.w, ANCHOR_MARGIN * layout.main.h
+    win = Rect(a.x - mx, a.y - my, a.w + 2 * mx, a.h + 2 * my)
+    hsv = _hsv(crop(frame, win))
+    m = cv2.inRange(hsv, NAVY[::2], NAVY[1::2]) > 0
+    H, W = frame.shape[:2]
+    rows = np.flatnonzero(m.mean(axis=1) > 0.4)
+    cols = np.flatnonzero(m.mean(axis=0) > 0.3)
+    if len(rows) == 0 or len(cols) == 0:
+        return NO_OFFSET
+    if abs((cols[-1] - cols[0] + 1) / W - a.w) > 0.15 * a.w:
+        return NO_OFFSET  # bar only partly drawn (transition) or occluded: don't trust it
+    x0 = round(win.x * W)
+    y0 = round(win.y * H)
+    cx = (x0 + (cols[0] + cols[-1] + 1) / 2) / W
+    top = (y0 + rows[0]) / H
+    return cx - (a.x + a.w / 2), top - a.y
+
+
+def clean(mask: np.ndarray) -> np.ndarray:
+    """Drop components touching the crop border (neighbouring UI, art) and long thin lines."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    h, w = mask.shape
+    keep = np.zeros(n, bool)
+    for i in range(1, n):
+        x, y, cw, ch, _ = stats[i]
+        if x == 0 or y == 0 or x + cw >= w or y + ch >= h:
+            continue
+        if cw > 4 * ch:
+            continue
+        keep[i] = True
+    return np.where(keep[labels], 255, 0).astype(np.uint8)
+
+
+def field_mask(frame: np.ndarray, layout: Layout, name: str,
+               off: Offset = NO_OFFSET) -> np.ndarray:
+    f = FIELDS[name]
+    img = crop(frame, region(layout, f.region, off))
+    if img.size == 0:
+        return np.zeros((1, 1), np.uint8)
+    if f.up > 1:
+        img = cv2.resize(img, None, fx=f.up, fy=f.up, interpolation=cv2.INTER_CUBIC)
+    m = f.ink(img)
+    if f.vclose:
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((f.vclose, 1), np.uint8))
+    return clean(m)
+
+
+def _box(r):
+    return r[2]
+
+
+def from_first_tall(items: list, box=lambda it: it) -> list:
+    """Drop leading items shorter than the digits (the 'LV' label before the level)."""
+    if not items:
+        return items
+    max_h = max(box(it)[3] for it in items)
+    for i, it in enumerate(items):
+        if box(it)[3] >= 0.8 * max_h:
+            return items[i:]
+    return items
+
+
+@lru_cache(maxsize=None)
+def _reader(font: str, root: str = str(GLYPH_ROOT)) -> GlyphReader:
+    return GlyphReader(Path(root) / font)
+
+
+class _Ctx:
+    """Collects glyph confidences while reading one frame."""
+
+    def __init__(self, glyph_root: Path):
+        self.root = str(glyph_root)
+        self.scores: list[float] = []
+        self.penalty = 1.0
+
+    def read(self, mask: np.ndarray, font: str, charset: str, pitch: float | None = None,
+             cluster: bool = True) -> list[tuple[str, float, tuple]]:
+        res = _reader(font, self.root).read_glyphs(mask, charset, pitch)
+        if cluster:
+            res = main_cluster(res, box=_box)
+        if font == "intro_level":
+            res = from_first_tall(res, box=_box)
+        self.scores.extend(s for _, s, _ in res)
+        return res
+
+    def text(self, mask: np.ndarray, font: str, charset: str, pitch: float | None = None) -> str:
+        return "".join(c for c, _, _ in self.read(mask, font, charset, pitch))
+
+    def field(self, frame: np.ndarray, layout: Layout, name: str, charset: str,
+              off: Offset = NO_OFFSET) -> list[tuple[str, float, tuple]]:
+        f = FIELDS[name]
+        return self.read(field_mask(frame, layout, name, off), f.font, charset, f.pitch,
+                         f.cluster)
+
+    def field_text(self, frame: np.ndarray, layout: Layout, name: str, charset: str,
+                   off: Offset = NO_OFFSET) -> str:
+        return "".join(c for c, _, _ in self.field(frame, layout, name, charset, off))
+
+    @property
+    def confidence(self) -> float:
+        return (min(self.scores) if self.scores else 0.0) * self.penalty
+
+
+# ---------------------------------------------------------------- parsing helpers
+
+_ACH = re.compile(r"(\d{1,3})\.(\d{4})")
+
+
+def parse_achievement(text: str) -> float | None:
+    """'101.0000%' -> 101.0; None when no 'N.NNNN' or out of 0..101."""
+    m = _ACH.search(re.sub(r"\.+", ".", text))  # a faint dot can fall apart in two
+    if not m:
+        return None
+    v = round(float(f"{m.group(1)}.{m.group(2)}"), 4)
+    return v if 0.0 <= v <= 101.0 else None
+
+
+def parse_prev_achievement(text: str) -> float | None:
+    """Intro-screen previous record: 0.0000% (or nothing) means never played -> None."""
+    v = parse_achievement(text)
+    return None if v is None or v == 0.0 else v
+
+
+def leading_digits(res: list[tuple[str, float, tuple]]) -> str:
+    """Digits up to the first non-digit or clearly shorter glyph (e.g. a broken "/")."""
+    if not res:
+        return ""
+    max_h = max(b[3] for _, _, b in res)
+    out = ""
+    for c, _, b in res:
+        if not c.isdigit() or b[3] < 0.75 * max_h:
+            break
+        out += c
+    return out
+
+
+def _int(text: str) -> int | None:
+    return int(text) if text.isdigit() else None
+
+
+# ---------------------------------------------------------------- result screen
+
+def table_offset(frame: np.ndarray, layout: Layout) -> tuple[float, float, float]:
+    """Locate the judgement table body via its blue header column.
+
+    Returns (dy, top, bottom) in frame-relative units: dy is the vertical displacement from
+    the nominal `sub.result_table_grid` (the table slides in during the entry animation).
+    """
+    loc = layout.region("sub.result_table_locator")
+    hsv = _hsv(crop(frame, loc))
+    m = cv2.inRange(hsv, HEADER_BLUE[::2], HEADER_BLUE[1::2])
+    rows = np.flatnonzero((m > 0).mean(axis=1) > 0.5)
+    grid = layout.region("sub.result_table_grid")
+    if len(rows) < 0.5 * grid.h / loc.h * m.shape[0]:
+        raise ReadError("judgement table not found")
+    H = frame.shape[0]
+    top = loc.y + rows[0] / H
+    bottom = loc.y + (rows[-1] + 1) / H
+    return top - grid.y, top, bottom
+
+
+def _slashed(cell_bgr: np.ndarray) -> bool:
+    hsv = _hsv(cell_bgr)
+    return np.count_nonzero(cv2.inRange(hsv, SLASH_BLUE[::2], SLASH_BLUE[1::2])) > 0.4 * hsv[..., 0].size
+
+
+def table_cells(frame: np.ndarray, layout: Layout) -> tuple[dict[tuple[str, str], np.ndarray], float]:
+    """{(row, col): BGR cell crop (inset from the borders)}, dy."""
+    dy, top, bottom = table_offset(frame, layout)
+    grid = layout.region("sub.result_table_grid")
+    rh = (bottom - top) / len(JUDGEMENT_ROWS)
+    cw = grid.w / len(JUDGEMENT_COLS)
+    out = {}
+    for i, row in enumerate(JUDGEMENT_ROWS):
+        for j, col in enumerate(JUDGEMENT_COLS):
+            r = Rect(grid.x + j * cw + 0.06 * cw, top + i * rh + 0.04 * rh, 0.88 * cw, 0.92 * rh)
+            out[(row, col)] = crop(frame, r)
+    return out, dy
+
+
+def read_table(frame: np.ndarray, layout: Layout, ctx: _Ctx) -> tuple[Judgements, float]:
+    cells, dy = table_cells(frame, layout)
+    rows: dict[str, dict[str, int | None]] = {r: {} for r in JUDGEMENT_ROWS}
+    for (row, col), cell in cells.items():
+        if _slashed(cell):
+            rows[row][col] = None
+            continue
+        v = _int(ctx.text(clean(TABLE_INK(cell)), TABLE_FONT, DIGITS, TABLE_PITCH))
+        if v is None:
+            raise ReadError(f"judgement cell {row}/{col} unreadable")
+        rows[row][col] = v
+    return Judgements(rows), dy
+
+
+def combo_for(j: Judgements, dx_score: int | None, dx_score_max: int | None) -> str | None:
+    """FC: no MISS; FC+: no GOOD either; AP: no GREAT either; AP+: DX score is the maximum
+    (every note CRITICAL PERFECT - the table does not show non-break CRITICALs, and 101%
+    does not imply it).  With an unreadable DX score an all-perfect play reports "AP"."""
+    def total(col):
+        return sum(r.get(col) or 0 for r in j.rows.values())
+    if total("miss"):
+        return None
+    if total("good"):
+        return "FC"
+    if total("great"):
+        return "FC+"
+    return "AP+" if dx_score is not None and dx_score == dx_score_max else "AP"
+
+
+def total_notes(j: Judgements) -> int:
+    return sum(v or 0 for r in j.rows.values() for v in r.values())
+
+
+def badge_lit(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET) -> bool:
+    hsv = _hsv(crop(frame, region(layout, "main.result_combo_badge", off)))
+    return float(np.mean(hsv[..., 1])) > 80
+
+
+def _rank_features(img: np.ndarray) -> np.ndarray:
+    small = cv2.resize(img, (96, 36), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_BGR2Lab).astype(np.float32)
+
+
+@lru_cache(maxsize=None)
+def _rank_templates(root: str = str(RANK_ROOT)) -> list[tuple[str, np.ndarray]]:
+    out = []
+    for p in sorted(Path(root).glob("*.png")):
+        name = p.stem.split("_", 1)[0].replace("p", "+")
+        out.append((name, _rank_features(cv2.imread(str(p)))))
+    return out
+
+
+def read_rank(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET,
+              root: Path = RANK_ROOT) -> tuple[str | None, float]:
+    """Best-matching rank-logo template (None if nothing matches >= RANK_MIN_SCORE)."""
+    feat = _rank_features(crop(frame, region(layout, "main.result_rank", off)))
+    pad = cv2.copyMakeBorder(feat, 3, 3, 4, 4, cv2.BORDER_REPLICATE)
+    best, best_s = None, -1.0
+    for name, t in _rank_templates(str(root)):
+        s = float(cv2.matchTemplate(pad, t, cv2.TM_CCOEFF_NORMED).max())
+        if s > best_s:
+            best, best_s = name, s
+    return (best, best_s) if best_s >= RANK_MIN_SCORE else (None, max(best_s, 0.0))
+
+
+def reconcile_rank(read: str | None, achievement: float) -> tuple[str, float]:
+    """(rank, confidence factor): rank_for(achievement) always wins; a disagreeing or
+    unreadable rank logo lowers the confidence."""
+    expected = rank_for(achievement)
+    if read is None:
+        return expected, P_RANK_UNREAD
+    return expected, (1.0 if read == expected else P_RANK_MISMATCH)
+
+
+def read_result_scored(frame: np.ndarray, layout: Layout,
+                       glyph_root: Path = GLYPH_ROOT,
+                       rank_root: Path = RANK_ROOT) -> tuple[ResultInfo, float]:
+    ctx = _Ctx(glyph_root)
+    off = main_offset(frame, layout, "main.result_anchor")
+
+    ach = parse_achievement(ctx.field_text(frame, layout, "result_achievement", DIGITS + ".%", off))
+    if ach is None:
+        raise ReadError("achievement unreadable")
+
+    judgements, dy = read_table(frame, layout, ctx)
+
+    fl = {}
+    for k in ("fast", "late"):
+        fl[k] = _int(ctx.field_text(frame, layout, f"result_{k}", DIGITS, (0.0, dy)))
+        if fl[k] is None:
+            raise ReadError(f"{k} unreadable")
+
+    # DX score: the panel slides in last; unreadable -> None (lower confidence)
+    m = re.search(r"(\d+)/(\d+)", ctx.field_text(frame, layout, "result_dx", DIGITS + "/", off))
+    dx = dx_max = None
+    if m:
+        dx, dx_max = int(m.group(1)), int(m.group(2))
+    if dx is None or dx_max != 3 * total_notes(judgements) or dx > dx_max:
+        ctx.penalty *= P_DXMAX
+
+    rating = _int(ctx.field_text(frame, layout, "result_rating", DIGITS, off))
+
+    rank, factor = reconcile_rank(read_rank(frame, layout, off, rank_root)[0], ach)
+    ctx.penalty *= factor
+
+    combo = combo_for(judgements, dx, dx_max)
+    if badge_lit(frame, layout, off) != (combo is not None):
+        ctx.penalty *= P_BADGE
+
+    info = ResultInfo(achievement=ach, rank=rank, combo=combo, judgements=judgements,
+                      fast=fl["fast"], late=fl["late"], dx_score=dx, dx_score_max=dx_max,
+                      rating=rating)
+    return info, ctx.confidence
+
+
+def read_result(main_frame: np.ndarray, layout: Layout) -> ResultInfo:
+    """Read the result screen (main + sub monitor are both in the one frame)."""
+    return read_result_scored(main_frame, layout)[0]
+
+
+# ---------------------------------------------------------------- intro screen
+
+def chart_type(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET) -> ChartType:
+    """STD charts show a blue 'スタンダード' badge; DX charts a white 'でらっくす' one."""
+    hsv = _hsv(crop(frame, region(layout, "main.intro_chart_badge", off)))
+    blue = cv2.inRange(hsv, (95, 150, 150), (115, 255, 255))
+    return ChartType.STD if np.count_nonzero(blue) > 0.12 * blue.size else ChartType.DX
+
+
+def read_intro_scored(frame: np.ndarray, layout: Layout,
+                      glyph_root: Path = GLYPH_ROOT) -> tuple[IntroInfo, float]:
+    ctx = _Ctx(glyph_root)
+    off = main_offset(frame, layout, "main.intro_anchor")
+
+    track = _int(ctx.field_text(frame, layout, "intro_track", DIGITS, off))
+    # sub monitor "TRACK n/m": the thin "/" may fall apart, so use the first and last glyph
+    sub = [c for c, _, _ in ctx.field(frame, layout, "sub_track", DIGITS + "/")]
+    sub_ok = len(sub) >= 2 and sub[0].isdigit() and sub[-1].isdigit()
+    track_total = int(sub[-1]) if sub_ok else None
+    if track is None and sub_ok:
+        track = int(sub[0])
+    if track is None:
+        raise ReadError("track number unreadable")
+    if sub_ok and int(sub[0]) != track:
+        ctx.penalty *= 0.5
+
+    rect = region(layout, "main.intro_card_border", off)
+    px = crop(frame, rect).reshape(-1, 3)
+    difficulty = classify_difficulty(tuple(int(v) for v in np.median(px, axis=0)))
+
+    lv = ctx.field(frame, layout, "intro_level", DIGITS + "+", off)
+    level = "".join(c for c, _, _ in lv)
+    if not re.fullmatch(r"\d{1,2}\+?", level):
+        raise ReadError(f"level unreadable: {level!r}")
+
+    prev_ach = parse_prev_achievement(
+        ctx.field_text(frame, layout, "intro_prev_ach", DIGITS + ".%", off))
+    prev_rank = prev_dx = None
+    if prev_ach is not None:
+        prev_rank = rank_for(prev_ach)
+        # "1234/ 2345": the numerator is the leading run of digits
+        lead = leading_digits(ctx.field(frame, layout, "intro_prev_dx", DIGITS + "/", off))
+        prev_dx = int(lead) if lead else None
+
+    info = IntroInfo(track=track, track_total=track_total, difficulty=difficulty, level=level,
+                     chart_type=chart_type(frame, layout, off), prev_achievement=prev_ach,
+                     prev_rank=prev_rank, prev_dx_score=prev_dx,
+                     jacket=crop(frame, region(layout, "main.intro_jacket", off)).copy())
+    return info, ctx.confidence
+
+
+def read_intro(frame: np.ndarray, layout: Layout) -> IntroInfo:
+    return read_intro_scored(frame, layout)[0]
+
+
+# ---------------------------------------------------------------- frame choice
+
+STABLE_DIFF = 4.0   # mean |grey difference| (0..255) below which two frames count as equal
+
+
+def _stable_view(frame: np.ndarray, layout: Layout) -> np.ndarray:
+    parts = []
+    for key in ("main.result_achievement", "sub.result_table_cells"):
+        g = cv2.cvtColor(crop(frame, layout.region(key)), cv2.COLOR_BGR2GRAY)
+        parts.append(cv2.resize(g, (64, 24), interpolation=cv2.INTER_AREA).astype(np.float32))
+    return np.concatenate(parts, axis=0)
+
+
+def pick_stable_frame(frames: list[tuple[float, np.ndarray]],
+                      layout: Layout | None = None) -> np.ndarray:
+    """From the back half of a result window, the *last* frame whose achievement and
+    judgement-table regions match the previous frame; falls back to the last frame.
+
+    The last (not the first) stable frame is taken because a transient overlay - e.g. the
+    dimmed "RATING up" pop-up shown after a rating increase - can itself stay still for a
+    second in the middle of the window, after which the plain result screen returns."""
+    if not frames:
+        raise ValueError("no frames")
+    layout = layout or load_layout("woorigame2")
+    start = max(1, len(frames) // 2)
+    prev = _stable_view(frames[start - 1][1], layout)
+    chosen = None
+    for _, f in frames[start:]:
+        cur = _stable_view(f, layout)
+        if float(np.mean(np.abs(cur - prev))) <= STABLE_DIFF:
+            chosen = f
+        prev = cur
+    return chosen if chosen is not None else frames[-1][1]

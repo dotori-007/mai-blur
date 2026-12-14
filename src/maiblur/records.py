@@ -55,8 +55,8 @@ class ResultInfo:
     judgements: Judgements
     fast: int
     late: int
-    dx_score: int
-    dx_score_max: int
+    dx_score: int | None      # None: not readable (e.g. still sliding in)
+    dx_score_max: int | None
     rating: int | None
 
 
