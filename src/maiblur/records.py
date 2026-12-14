@@ -1,0 +1,112 @@
+"""Record types filled by the screen readers, plus rank and difficulty rules."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from enum import Enum
+
+import numpy as np
+
+from .segment import SongSegment
+
+
+class Difficulty(str, Enum):
+    BASIC = "BASIC"
+    ADVANCED = "ADVANCED"
+    EXPERT = "EXPERT"
+    MASTER = "MASTER"
+    REMASTER = "REMASTER"
+    UTAGE = "UTAGE"
+
+
+class ChartType(str, Enum):
+    STD = "STD"
+    DX = "DX"
+
+
+JUDGEMENT_ROWS = ("tap", "hold", "slide", "touch", "break")
+JUDGEMENT_COLS = ("critical", "perfect", "great", "good", "miss")
+
+
+@dataclass
+class Judgements:
+    """rows[row][col] -> count, or None where the screen does not show that cell."""
+    rows: dict[str, dict[str, int | None]]
+
+
+@dataclass
+class IntroInfo:
+    track: int
+    track_total: int | None
+    difficulty: Difficulty
+    level: str
+    chart_type: ChartType
+    prev_achievement: float | None
+    prev_rank: str | None
+    prev_dx_score: int | None
+    jacket: np.ndarray | None = None
+
+
+@dataclass
+class ResultInfo:
+    achievement: float
+    rank: str
+    combo: str | None  # FC, FC+, AP, AP+ or None
+    judgements: Judgements
+    fast: int
+    late: int
+    dx_score: int
+    dx_score_max: int
+    rating: int | None
+
+
+@dataclass
+class SongRecord:
+    segment: SongSegment
+    intro: IntroInfo | None
+    result: ResultInfo | None
+    song_id: str | None
+    title: str | None
+    confidence: float
+
+
+# (minimum achievement, rank), checked top-down.
+_RANKS = [(100.5, "SSS+"), (100.0, "SSS"), (99.5, "SS+"), (99.0, "SS"), (98.0, "S+"),
+          (97.0, "S"), (94.0, "AAA"), (90.0, "AA"), (80.0, "A"), (75.0, "BBB"),
+          (70.0, "BB"), (60.0, "B"), (50.0, "C")]
+
+
+def rank_for(achievement: float) -> str:
+    """Rank for an achievement percentage in 0..101 (101 is the max with all breaks)."""
+    if not (0.0 <= achievement <= 101.0):  # also rejects NaN
+        raise ValueError(f"achievement out of range 0..101: {achievement!r}")
+    for lo, rank in _RANKS:
+        if achievement >= lo:
+            return rank
+    return "D"
+
+
+# Reference card-border colours, RGB.  MASTER values come from the two fixture recordings
+# (v1 median BGR (230,110,180), v2 (228,82,161)); the rest are nominal maimai colours,
+# not yet calibrated against real frames (no fixtures carry them).
+DIFFICULTY_REFS_RGB: dict[Difficulty, list[tuple[int, int, int]]] = {
+    Difficulty.BASIC: [(70, 200, 70)],
+    Difficulty.ADVANCED: [(250, 190, 10)],
+    Difficulty.EXPERT: [(250, 70, 80)],
+    Difficulty.MASTER: [(180, 110, 230), (161, 82, 228)],
+    Difficulty.REMASTER: [(235, 225, 250)],
+    Difficulty.UTAGE: [(255, 60, 190)],
+}
+
+
+def classify_difficulty(bgr: tuple[int, int, int]) -> Difficulty:
+    """Nearest reference colour (Euclidean in BGR) -> difficulty."""
+    b, g, r = bgr
+    best, best_d = None, math.inf
+    for diff, refs in DIFFICULTY_REFS_RGB.items():
+        for rr, rg, rb in refs:
+            d = (r - rr) ** 2 + (g - rg) ** 2 + (b - rb) ** 2
+            if d < best_d:
+                best, best_d = diff, d
+    assert best is not None
+    return best

@@ -8,6 +8,7 @@
     "main.result_title_bar": [0.32, 0.205, 0.43, 0.03],
     "main.intro_track_bar": [0.36, 0.11, 0.28, 0.035],
     "main.intro_title_bar": [0.34, 0.59, 0.30, 0.03],
+    "main.intro_card_border": [0.322, 0.24, 0.018, 0.26],
     "main.select_back": [0.25, 0.85, 0.13, 0.07],
     "main.select_next": [0.60, 0.84, 0.12, 0.07],
     "main.select_timer": [0.43, 0.80, 0.14, 0.08],
