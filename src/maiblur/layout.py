@@ -23,11 +23,25 @@ class Rect:
 
 @dataclass(frozen=True)
 class Layout:
+    """Panel rects are relative to the whole frame.
+
+    `regions` keys are "<panel>.<name>" where <panel> is "main", "sub" or "camera";
+    the Rect is relative to the INSIDE of that panel (so it survives panel re-tuning).
+    Use `region(key)` to get the frame-relative Rect.
+    """
     name: str
     main: Rect
     sub: Rect
     camera: Rect
     regions: dict[str, Rect] = field(default_factory=dict)
+
+    def region(self, key: str) -> Rect:
+        panel_name, _, _ = key.partition(".")
+        if panel_name not in ("main", "sub", "camera"):
+            raise ValueError(f"region key must start with main./sub./camera.: {key!r}")
+        p: Rect = getattr(self, panel_name)
+        r = self.regions[key]
+        return Rect(p.x + r.x * p.w, p.y + r.y * p.h, r.w * p.w, r.h * p.h)
 
 
 def load_layout(name_or_path: str) -> Layout:

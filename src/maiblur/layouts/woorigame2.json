@@ -3,5 +3,16 @@
   "main": [0, 0, 0.5547, 1],
   "sub": [0.5547, 0, 0.4453, 0.3241],
   "camera": [0.5547, 0.3241, 0.4453, 0.6759],
-  "regions": {}
+  "regions": {
+    "main.circle": [0.0, 0.015, 0.99, 0.972],
+    "main.result_title_bar": [0.32, 0.205, 0.43, 0.03],
+    "main.intro_track_bar": [0.36, 0.11, 0.28, 0.035],
+    "main.intro_title_bar": [0.34, 0.59, 0.30, 0.03],
+    "main.select_back": [0.25, 0.85, 0.13, 0.07],
+    "main.select_next": [0.60, 0.84, 0.12, 0.07],
+    "main.select_timer": [0.43, 0.80, 0.14, 0.08],
+    "sub.play_title_bar": [0.32, 0.565, 0.33, 0.06],
+    "sub.result_table_header": [0.07, 0.55, 0.08, 0.37],
+    "sub.result_table_cells": [0.30, 0.55, 0.38, 0.37]
+  }
 }
