@@ -23,22 +23,28 @@ class InputFile:
 def _duration(path: Path) -> float:
     cap = cv2.VideoCapture(str(path))
     try:
+        if not cap.isOpened():
+            raise ValueError(f"cannot open video file: {path}")
         fps = cap.get(cv2.CAP_PROP_FPS)
         n = cap.get(cv2.CAP_PROP_FRAME_COUNT)
     finally:
         cap.release()
-    return n / fps if fps > 0 else 0.0
+    if not (fps > 0 and n > 0):
+        raise ValueError(f"non-positive duration (fps={fps}, frames={n}): {path}")
+    return n / fps
 
 
-def parse_start(path: Path) -> datetime:
+def parse_start(path: Path, duration_s: float | None = None) -> datetime:
     m = _NAME_RE.search(Path(path).stem)
     if m:
         try:
             return datetime(*map(int, m.groups()))
         except ValueError:
             pass
+    if duration_s is None:
+        duration_s = _duration(Path(path))
     mtime = datetime.fromtimestamp(Path(path).stat().st_mtime)
-    return mtime - timedelta(seconds=_duration(Path(path)))
+    return mtime - timedelta(seconds=duration_s)
 
 
 def discover_inputs(paths: list[Path]) -> list[InputFile]:
@@ -48,11 +54,15 @@ def discover_inputs(paths: list[Path]) -> list[InputFile]:
             found += [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXTS]
         else:
             found.append(p)
-    items = sorted(((parse_start(f), f) for f in found), key=lambda t: (t[0], str(t[1])))
-    if not items:
+    probed = []
+    for f in found:
+        d = _duration(f)
+        probed.append((parse_start(f, d), f, d))
+    probed.sort(key=lambda t: (t[0], str(t[1])))
+    if not probed:
         return []
-    t0 = items[0][0]
-    return [InputFile(f, s, _duration(f), (s - t0).total_seconds()) for s, f in items]
+    t0 = probed[0][0]
+    return [InputFile(f, s, d, (s - t0).total_seconds()) for s, f, d in probed]
 
 
 def global_to_local(files: list[InputFile], t: float) -> tuple[InputFile, float] | None:
