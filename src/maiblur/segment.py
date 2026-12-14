@@ -94,8 +94,6 @@ def _runs(samples: list[Sample]) -> list[_Run]:
         gapped = bool(cur) and s.t - cur[-1].t > MAX_GAP
         if cur and (s.kind != cur[0].kind or gapped):
             flush(s.t, gapped)
-        elif not cur and runs:
-            pass
         cur.append(s)
     flush(None, False)
     return runs
@@ -154,6 +152,12 @@ def segment(samples: list[Sample]) -> list[Game]:
                 cur.broken = True
         times = [s.t for s in run.samples]
         kind = run.kind
+
+        if kind in (ScreenKind.TRACK_INTRO, ScreenKind.PLAY) and cur is not None:
+            run_track = next((x.track for x in run.samples if x.track is not None), None)
+            if cur.track is not None and run_track is not None and run_track != cur.track:
+                close_song()  # track number changed: a different song, whatever lies between
+                cur = None
 
         if kind == ScreenKind.TRACK_INTRO:
             if cur is None or cur.phase != "intro":
