@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maiblur"
+version = "0.1.0"
+description = "Analyze maimai DX play recordings"
+requires-python = ">=3.10"
+dependencies = ["opencv-python-headless", "numpy", "requests"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+maiblur = ["layouts/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
