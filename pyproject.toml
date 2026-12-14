@@ -20,3 +20,4 @@ maiblur = ["layouts/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: tests on real recordings (deselect with -m \"not slow\")"]
