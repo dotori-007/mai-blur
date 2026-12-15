@@ -507,11 +507,14 @@ def format_table(a: Analysis) -> str:
 
 # ---------------------------------------------------------------- field edits
 
-_LEVEL_RE = re.compile(r"^\d{1,2}\+?$")
+_LEVEL_RE = re.compile(r"^\d{1,2}[+?]?$")        # "7", "13", "13+", UTAGE "14?"
 INTRO_FIELDS = ("track_total", "chart_type", "difficulty", "level", "prev_dx_score")
 CHART_FIELDS = ("difficulty", "level", "chart_type")  # also on the result screen
-_DIFFICULTY_NAMES = {d.value: d for d in Difficulty} | {"RE:MASTER": Difficulty.REMASTER,
-                                                         "RE MASTER": Difficulty.REMASTER}
+_DIFFICULTY_NAMES = {d.value: d for d in Difficulty} | {
+    "RE:MASTER": Difficulty.REMASTER, "RE MASTER": Difficulty.REMASTER,
+    "BAS": Difficulty.BASIC, "ADV": Difficulty.ADVANCED, "EXP": Difficulty.EXPERT,
+    "MAS": Difficulty.MASTER, "REMAS": Difficulty.REMASTER, "U·TA·GE": Difficulty.UTAGE,
+    "宴": Difficulty.UTAGE}
 _CHART_NAMES = {"STD": ChartType.STD, "STANDARD": ChartType.STD, "SD": ChartType.STD,
                 "DX": ChartType.DX, "DELUXE": ChartType.DX}
 
@@ -656,7 +659,7 @@ def _set_field(rec: SongRecord, name: str, raw: str, songdb) -> None:
             i.track_total = v
     elif name == "level":
         if not _LEVEL_RE.match(raw):
-            raise ValueError(f"레벨은 13, 13+ 같은 형식이어야 합니다: {raw!r}")
+            raise ValueError(f"레벨은 7, 13, 13+, 14? 같은 형식이어야 합니다: {raw!r}")
         i.level = raw
     elif name == "prev_achievement":
         v = _parse_ach(raw, allow_none=True)
@@ -919,7 +922,7 @@ def _record_from(R: _Reader, d, w) -> SongRecord:
         wi = f"{w}.intro"
         level = R.str(di, "level", wi, none=True)      # null: unreadable
         if level is not None and not _LEVEL_RE.match(level):
-            R.fail(f"{wi}.level", f"13, 13+ 같은 형식이어야 합니다 (현재 {level!r})")
+            R.fail(f"{wi}.level", f"7, 13, 13+, 14? 같은 형식이어야 합니다 (현재 {level!r})")
         prev = R.num(di, "prev_achievement", wi, 0, 101, none=True)
         prev = None if prev == 0.0 else prev
         intro = IntroInfo(
@@ -954,7 +957,7 @@ def _record_from(R: _Reader, d, w) -> SongRecord:
         if dr.get("difficulty") is not None:            # chart info of a song without intro
             level = R.str(dr, "level", wr, none=True)
             if level is not None and not _LEVEL_RE.match(level):
-                R.fail(f"{wr}.level", f"13, 13+ 같은 형식이어야 합니다 (현재 {level!r})")
+                R.fail(f"{wr}.level", f"7, 13, 13+, 14? 같은 형식이어야 합니다 (현재 {level!r})")
             result.difficulty = R.enum(dr, "difficulty", wr, Difficulty)
             result.level = level
             result.chart_type = R.enum(dr, "chart_type", wr, ChartType)

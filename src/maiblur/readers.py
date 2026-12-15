@@ -63,6 +63,7 @@ P_IMPLAUSIBLE = 0.6        # an optional value (rating, DX, track total, prev DX
                            # unreadable, implausible or doubtful and is returned as None
 DXMAX_SUSPECT_CELLS = 3    # table cells doubted when the DX max does not fit the table
 P_TRACK_MISMATCH = 0.5     # main-screen track number != sub-monitor "TRACK n/m"
+P_UNVERIFIED = 0.8         # a value the readers have never seen a real sample of (asked)
 P_COLOUR = 0.8             # difficulty colour / chart badge close to the decision boundary
 # chart badge: blue fraction measured 0.024 on DX and 0.247 on STD intros (threshold 0.12);
 # fractions in the middle third between them are doubtful
@@ -686,7 +687,20 @@ def read_result_chart(frame: np.ndarray, layout: Layout, glyph_root: Path = GLYP
         level = m.group()
     else:
         ctx.optional_missing("level")
+    _flag_unverified(ctx, difficulty, level)
     return difficulty, level, ctype, ctx.doubtful
+
+
+# Difficulty colours never calibrated on a real capture, and single-digit levels (the level
+# font lacks 6-9, so a "7" could match a known digit confidently): always asked.
+UNVERIFIED_DIFFICULTIES = (Difficulty.BASIC, Difficulty.ADVANCED)
+
+
+def _flag_unverified(ctx: "_Ctx", difficulty: Difficulty, level: str | None) -> None:
+    if difficulty in UNVERIFIED_DIFFICULTIES:
+        ctx.penalize(P_UNVERIFIED, f"{difficulty.value} colour not calibrated", ["difficulty"])
+    if level is not None and len(level.rstrip("+?")) == 1:
+        ctx.penalize(P_UNVERIFIED, f"single-digit level {level}", ["level"])
 
 
 def read_result_jacket(frame: np.ndarray, layout: Layout) -> np.ndarray:
@@ -770,6 +784,7 @@ def read_intro_detail(frame: np.ndarray, layout: Layout,
         level = m.group()
     else:
         ctx.optional_missing("level")
+    _flag_unverified(ctx, difficulty, level)
 
     # previous record: "0.0000%" or an empty plate = never played -> None (no penalty);
     # ink that does not read as a plausible record -> None with a penalty
