@@ -47,6 +47,8 @@ def scan_spans(inputs, spans: list[tuple[float, float]], detector: FaceDetector,
     for k, (a, b) in enumerate(spans):
         for clip in render.video_clips(inputs, a, b):
             cap = cv2.VideoCapture(str(clip.path))
+            if not cap.isOpened():
+                raise ValueError(f"얼굴을 찾으려고 녹화를 열지 못했습니다: {clip.path}")
             try:
                 src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
                 step = max(1, round(src_fps / fps))
@@ -163,7 +165,8 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                                                          out, encoder))
                     written.append(out)
             if mode in ("game", "both"):
-                bg_uri = cards.write_image(last_bg, tmpd / f"g{gi}_sum_bg.png")
+                bg_uri = (cards.write_image(last_bg, tmpd / f"g{gi}_sum_bg.png")
+                          if last_bg is not None else None)
                 when = stamp.strftime("%Y년 %m월 %d일 %H:%M")
                 summary = cards.render_png(cards.summary_html(game, when, bg_uri, arts),
                                            tmpd / f"g{gi}_summary.png")

@@ -91,11 +91,21 @@ def camera_px(layout: Layout, width: int, height: int) -> tuple[int, int, int, i
 
 def region_px(r: BlurRegion, layout: Layout, width: int, height: int
               ) -> tuple[int, int, int, int]:
-    """Camera-relative region -> frame pixels (x, y, w, h), even-sized for the encoder."""
+    """Camera-relative region -> frame pixels (x, y, w, h), even-aligned for the encoder.
+    Rounded OUTWARD (never leaves an edge strip sharp) and kept inside the frame."""
     cx, cy, cw, ch = camera_px(layout, width, height)
-    x, y = cx + round(r.x * cw), cy + round(r.y * ch)
-    w, h = max(2, round(r.w * cw)) & ~1, max(2, round(r.h * ch)) & ~1
-    return x & ~1, y & ~1, w, h
+
+    def span(a: float, b: float, limit: int) -> tuple[int, int]:
+        lo = max(0, int(np.floor(a)) & ~1)
+        hi = min(limit & ~1, (int(np.ceil(b)) + 1) & ~1)
+        if hi - lo < 2:
+            lo = max(0, min(lo, (limit & ~1) - 2))
+            hi = lo + 2
+        return lo, hi - lo
+
+    x, w = span(cx + r.x * cw, cx + (r.x + r.w) * cw, width)
+    y, h = span(cy + r.y * ch, cy + (r.y + r.h) * ch, height)
+    return x, y, w, h
 
 
 def blur_box(frame: np.ndarray, box: tuple[int, int, int, int]) -> None:

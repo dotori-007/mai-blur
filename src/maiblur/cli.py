@@ -304,8 +304,8 @@ def _blur_config(args, a, layout, detector, out: TextIO):
     """--preset, else the saved default, else face suggestions; --edit-blur (or no preset
     yet) opens the region window.  None = the user cancelled."""
     from . import blur, blur_editor, export
-    name = args.preset or DEFAULT_PRESET
-    have = name in blur.list_presets()
+    name = (args.preset or DEFAULT_PRESET).strip()
+    have = name.casefold() in {n.casefold() for n in blur.list_presets()}
     if args.preset and not have:
         raise ValueError(f"블러 프리셋 '{name}'이(가) 없습니다 "
                          f"(있는 것: {', '.join(blur.list_presets()) or '없음'})")
@@ -325,6 +325,10 @@ def _blur_config(args, a, layout, detector, out: TextIO):
     out.write("블러 영역 창: 드래그로 추가/이동, Delete 삭제, f 얼굴 자동 블러 켜기/끄기, "
               "Enter 저장, Esc 취소\n")
     cfg = blur_editor.run_editor(frames, layout, cfg, f"블러 영역 - {name}")
+    if cfg is not None and not cfg.regions:
+        out.write("블러 영역이 하나도 없어 저장하지 않았습니다 (얼굴 자동 인식만으로는 "
+                  "옆얼굴·안경을 놓칩니다).\n")
+        return None
     if cfg is not None:
         out.write(f"블러 프리셋 저장: {blur.save_preset(name, cfg)}\n")
     return cfg
@@ -375,8 +379,10 @@ def _render_cmd(args, out: TextIO) -> int:
         if cfg is None:
             out.write("블러 영역을 저장하지 않아 내보내기를 취소했습니다.\n")
             return 1
-        if not cfg.regions and not cfg.faces:
-            out.write("주의: 블러 영역이 없고 얼굴 자동 블러도 꺼져 있습니다.\n")
+        if not cfg.regions and (not cfg.faces or detector is None):
+            out.write("오류: 블러 영역이 없고 얼굴 자동 블러도 쓸 수 없어 얼굴이 그대로 "
+                      "나옵니다. --edit-blur로 영역을 정하세요.\n")
+            return 1
         t0 = time.perf_counter()
         files = export.export(a, layout, cfg, Path(args.out), args.mode, ffmpeg,
                               detector if cfg.faces else None, _say(out))
