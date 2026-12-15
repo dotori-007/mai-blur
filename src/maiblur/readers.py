@@ -20,7 +20,15 @@ Combo (FC/FC+/AP/AP+) is derived from the judgement table (+ DX score for AP+) a
 cross-checked against the combo badge being lit.
 
 The `*_scored` functions also return a confidence in 0..1 (minimum glyph match score times
-penalties for failed cross-checks) for `SongRecord.confidence`.
+penalties for failed cross-checks) for `SongRecord.confidence`.  The `*_detail` functions add
+the set of *doubtful fields*: every value keeps its own confidence (its glyphs' minimum times
+the penalties attributed to it), and a field below CONFIDENCE_OK - or an optional field that
+came back None because it was unreadable - is doubtful.  Field names: "track", "track_total",
+"level", "prev_achievement", "prev_dx_score" (intro); "achievement", "combo", "fast", "late",
+"dx_score", "rating", "judgements.<row>.<col>" (result).  A rank-logo disagreement is charged
+to "achievement" (the rank is derived from it), a DX max that does not fit the table to
+"dx_score", a combo badge disagreement to "combo".  Difficulty and chart type are colour
+tests without a confidence and are never reported doubtful.
 """
 from __future__ import annotations
 
@@ -175,6 +183,9 @@ FIELDS: dict[str, Field] = {
     "intro_prev_ach": Field("main.intro_prev_ach", "intro_prev", ink_hsv(PREV_YELLOW), up=3),
     "intro_prev_dx": Field("main.intro_prev_dx", "intro_prev",
                            ink_hsv((0, 179, 0, 100, 200, 255)), up=3, vclose=3),
+    # result-screen MY BEST: white digits on navy, small enough that neighbours touch
+    "result_my_best": Field("main.result_my_best", "intro_prev",
+                            ink_hsv((0, 179, 0, 60, 215, 255)), up=3, pitch=0.7),
     "sub_track": Field("sub.track", "sub_track", ink_hsv((0, 179, 90, 255, 70, 255)), up=2,
                        vclose=5, cluster=False),
 }
@@ -285,14 +296,22 @@ class _Ctx:
         self.penalty = 1.0
         self.notes: list[str] = []   # why the confidence was lowered (debugging/report)
         self._incomplete: set[str] = set()
+        self.field_conf: dict[str, float] = {}   # per-field confidence (see module doc)
+        self._font_of: dict[str, str] = {}       # field -> font it was read with
 
-    def penalize(self, factor: float, why: str) -> None:
+    def charge(self, fields, factor: float) -> None:
+        """Lower the confidence of individual fields (not the record confidence)."""
+        for k in fields:
+            self.field_conf[k] = self.field_conf.get(k, 1.0) * factor
+
+    def penalize(self, factor: float, why: str, fields=()) -> None:
         if factor < 1.0:
             self.penalty *= factor
             self.notes.append(f"{why} x{factor}")
+            self.charge(fields, factor)
 
     def read(self, mask: np.ndarray, font: str, charset: str, pitch: float | None = None,
-             cluster: bool = True) -> list[tuple[str, float, tuple]]:
+             cluster: bool = True, what: str | None = None) -> list[tuple[str, float, tuple]]:
         reader = _reader(font, self.root)
         res = reader.read_glyphs(mask, charset, pitch)
         if cluster:
@@ -303,13 +322,15 @@ class _Ctx:
             if not self._incomplete:
                 self.penalize(P_INCOMPLETE, f"font {font} lacks {reader.missing(DIGITS)}")
             self._incomplete.add(font)
+        if what is not None:
+            self._font_of[what] = font
         return res
 
     def field(self, frame: np.ndarray, layout: Layout, name: str, charset: str,
-              off: Offset = NO_OFFSET) -> list[tuple[str, float, tuple]]:
+              off: Offset = NO_OFFSET, what: str | None = None) -> list[tuple[str, float, tuple]]:
         f = FIELDS[name]
         return self.read(field_mask(frame, layout, name, off), f.font, charset, f.pitch,
-                         f.cluster)
+                         f.cluster, what)
 
     def accept(self, value_scores: list[float], n_extra: int = 0, what: str = "") -> bool:
         """Score a parsed value by its own glyphs.  False (nothing recorded) when a glyph
@@ -318,18 +339,26 @@ class _Ctx:
             self.notes.append(f"{what}: doubtful glyph" if value_scores else f"{what}: empty")
             return False
         self.scores.extend(value_scores)
+        self.charge([what], min(value_scores))
+        if self._font_of.get(what) in self._incomplete:
+            self.charge([what], P_INCOMPLETE)
         if min(value_scores) < 1.0:
             self.notes.append(f"{what}: min glyph {min(value_scores):.3f}")
         if n_extra:
-            self.penalize(P_EXTRA, f"{what}: {n_extra} extra glyph(s)")
+            self.penalize(P_EXTRA, f"{what}: {n_extra} extra glyph(s)", [what])
         return True
 
     def optional_missing(self, what: str) -> None:
         self.penalize(P_IMPLAUSIBLE, f"{what} -> None")
+        self.field_conf[what] = 0.0     # unreadable: the value is unknown, not "none"
 
     @property
     def confidence(self) -> float:
         return (min(self.scores) if self.scores else 0.0) * self.penalty
+
+    @property
+    def doubtful(self) -> set[str]:
+        return {k for k, c in self.field_conf.items() if c < CONFIDENCE_OK}
 
 
 # ---------------------------------------------------------------- parsing helpers
@@ -443,9 +472,10 @@ def read_table(frame: np.ndarray, layout: Layout, ctx: _Ctx) -> tuple[Judgements
         if _slashed(cell):
             rows[row][col] = None
             continue
-        res = ctx.read(clean(TABLE_INK(cell)), TABLE_FONT, DIGITS, TABLE_PITCH)
+        key = f"judgements.{row}.{col}"
+        res = ctx.read(clean(TABLE_INK(cell)), TABLE_FONT, DIGITS, TABLE_PITCH, what=key)
         m, sc, extra = match_glyphs(res, r"^\d+$")
-        if not m or not ctx.accept(sc, extra, f"cell {row}/{col}"):
+        if not m or not ctx.accept(sc, extra, key):
             raise ReadError(f"judgement cell {row}/{col} unreadable or doubtful")
         rows[row][col] = int(m.group())
     return Judgements(rows), dy
@@ -522,7 +552,7 @@ def read_achievement_scored(frame: np.ndarray, layout: Layout,
 
 
 def _read_achievement(frame, layout, ctx: _Ctx, off: Offset) -> float:
-    res = ctx.field(frame, layout, "result_achievement", DIGITS + ".%", off)
+    res = ctx.field(frame, layout, "result_achievement", DIGITS + ".%", off, "achievement")
     m, sc, extra = match_glyphs(res, _ACH, allowed="%")
     ach = _ach_value(m)
     if ach is None or not ctx.accept(sc, extra, "achievement"):
@@ -539,6 +569,14 @@ def _read_int(ctx: _Ctx, res: Glyphs, what: str) -> int | None:
 def read_result_scored(frame: np.ndarray, layout: Layout,
                        glyph_root: Path = GLYPH_ROOT,
                        rank_root: Path = RANK_ROOT) -> tuple[ResultInfo, float]:
+    info, conf, _ = read_result_detail(frame, layout, glyph_root, rank_root)
+    return info, conf
+
+
+def read_result_detail(frame: np.ndarray, layout: Layout,
+                       glyph_root: Path = GLYPH_ROOT,
+                       rank_root: Path = RANK_ROOT) -> tuple[ResultInfo, float, set[str]]:
+    """read_result_scored plus the doubtful field names (see the module doc)."""
     ctx = _Ctx(glyph_root)
     off = main_offset(frame, layout, "main.result_anchor")
     ach = _read_achievement(frame, layout, ctx, off)
@@ -546,37 +584,55 @@ def read_result_scored(frame: np.ndarray, layout: Layout,
 
     fl = {}
     for k in ("fast", "late"):
-        fl[k] = _read_int(ctx, ctx.field(frame, layout, f"result_{k}", DIGITS, (0.0, dy)), k)
+        fl[k] = _read_int(ctx, ctx.field(frame, layout, f"result_{k}", DIGITS, (0.0, dy), k), k)
         if fl[k] is None:
             raise ReadError(f"{k} unreadable or doubtful")
 
     # DX score: the panel slides in last; unreadable / inconsistent -> None (lower confidence)
-    res = ctx.field(frame, layout, "result_dx", DIGITS + "/", off)
+    res = ctx.field(frame, layout, "result_dx", DIGITS + "/", off, "dx_score")
     m, sc, extra = match_glyphs(res, r"(\d+)/(\d+)")
     dx = dx_max = None
-    if m and ctx.accept(sc, extra, "dx"):
+    if m and ctx.accept(sc, extra, "dx_score"):
         dx, dx_max = int(m.group(1)), int(m.group(2))
         if dx_max != 3 * total_notes(judgements) or dx > dx_max:
-            ctx.penalize(P_DXMAX, "dx_max != 3 x notes")
+            ctx.penalize(P_DXMAX, "dx_max != 3 x notes", ["dx_score"])
     else:
-        ctx.optional_missing("dx")
+        ctx.optional_missing("dx_score")
 
-    rating = _read_int(ctx, ctx.field(frame, layout, "result_rating", DIGITS, off), "rating")
+    rating = _read_int(ctx, ctx.field(frame, layout, "result_rating", DIGITS, off, "rating"),
+                       "rating")
     if rating is None or not RATING_RANGE[0] <= rating <= RATING_RANGE[1]:
         rating = None
         ctx.optional_missing("rating")
 
     rank, factor = reconcile_rank(read_rank(frame, layout, off, rank_root)[0], ach)
-    ctx.penalize(factor, "rank logo disagrees / unreadable")
+    ctx.penalize(factor, "rank logo disagrees / unreadable",
+                 ["achievement"] if factor < P_RANK_UNREAD else [])
 
     combo = combo_for(judgements, dx, dx_max)
     if badge_lit(frame, layout, off) != (combo is not None):
-        ctx.penalize(P_BADGE, "combo badge disagrees")
+        ctx.penalize(P_BADGE, "combo badge disagrees", ["combo"])
 
     info = ResultInfo(achievement=ach, rank=rank, combo=combo, judgements=judgements,
                       fast=fl["fast"], late=fl["late"], dx_score=dx, dx_score_max=dx_max,
                       rating=rating)
-    return info, ctx.confidence
+    return info, ctx.confidence, ctx.doubtful
+
+
+def read_result_my_best(frame: np.ndarray, layout: Layout,
+                        glyph_root: Path = GLYPH_ROOT) -> tuple[float | None, float]:
+    """The result screen's "MY BEST" plate (the previous best, shown above the achievement)
+    -> (value, confidence).  None when the plate is absent, empty, 0.0000% (never played) or
+    doubtful; read with the intro_prev font (same game font, white instead of yellow).
+    A 6 can read as 5 at ~0.88 - use the value only at confidence >= CONFIDENCE_OK."""
+    ctx = _Ctx(glyph_root)
+    off = main_offset(frame, layout, "main.result_anchor")
+    res = ctx.field(frame, layout, "result_my_best", DIGITS + ".%", off, "my_best")
+    m, sc, extra = match_glyphs(res, _ACH, allowed="%")
+    v = _ach_value(m)
+    if v is None or v == 0.0 or not ctx.accept(sc, extra, "my_best"):
+        return None, 0.0
+    return v, ctx.confidence
 
 
 def read_result_jacket(frame: np.ndarray, layout: Layout) -> np.ndarray:
@@ -602,29 +658,38 @@ def chart_type(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET) -> Ch
 
 def read_intro_scored(frame: np.ndarray, layout: Layout,
                       glyph_root: Path = GLYPH_ROOT) -> tuple[IntroInfo, float]:
+    info, conf, _ = read_intro_detail(frame, layout, glyph_root)
+    return info, conf
+
+
+def read_intro_detail(frame: np.ndarray, layout: Layout,
+                      glyph_root: Path = GLYPH_ROOT) -> tuple[IntroInfo, float, set[str]]:
+    """read_intro_scored plus the doubtful field names (see the module doc)."""
     ctx = _Ctx(glyph_root)
     off = main_offset(frame, layout, "main.intro_anchor")
 
-    track = _read_int(ctx, ctx.field(frame, layout, "intro_track", DIGITS, off), "track")
+    track = _read_int(ctx, ctx.field(frame, layout, "intro_track", DIGITS, off, "track"),
+                      "track")
     # sub monitor "TRACK n/m": the thin "/" may fall apart, so use the first and last glyph
-    sub = ctx.field(frame, layout, "sub_track", DIGITS + "/")
+    sub = ctx.field(frame, layout, "sub_track", DIGITS + "/", what="track_total")
     sub_ok = (len(sub) >= 2 and sub[0][0].isdigit() and sub[-1][0].isdigit()
-              and ctx.accept([sub[0][1], sub[-1][1]], 0, "sub track"))
+              and ctx.accept([sub[0][1], sub[-1][1]], 0, "track_total"))
     track_total = int(sub[-1][0]) if sub_ok else None
     if track is None and sub_ok:
         track = int(sub[0][0])
+        ctx.charge(["track"], ctx.field_conf.get("track_total", 1.0))
     if track is None:
         raise ReadError("track number unreadable or doubtful")
     if not sub_ok:
         ctx.optional_missing("track_total")
     elif int(sub[0][0]) != track or track_total < track:
-        ctx.penalize(P_TRACK_MISMATCH, "sub-monitor track disagrees")
+        ctx.penalize(P_TRACK_MISMATCH, "sub-monitor track disagrees", ["track", "track_total"])
 
     rect = region(layout, "main.intro_card_border", off)
     px = crop(frame, rect).reshape(-1, 3)
     difficulty = classify_difficulty(tuple(int(v) for v in np.median(px, axis=0)))
 
-    lv = ctx.field(frame, layout, "intro_level", DIGITS + "+", off)
+    lv = ctx.field(frame, layout, "intro_level", DIGITS + "+", off, "level")
     m, sc, extra = match_glyphs(lv, r"^\d{1,2}\+?$")
     if not m or not ctx.accept(sc, extra, "level"):
         raise ReadError(f"level unreadable or doubtful: {''.join(c for c, _, _ in lv)!r}")
@@ -632,7 +697,7 @@ def read_intro_scored(frame: np.ndarray, layout: Layout,
 
     # previous record: "0.0000%" or an empty plate = never played -> None (no penalty);
     # ink that does not read as a plausible record -> None with a penalty
-    res = ctx.field(frame, layout, "intro_prev_ach", DIGITS + ".%", off)
+    res = ctx.field(frame, layout, "intro_prev_ach", DIGITS + ".%", off, "prev_achievement")
     m, sc, extra = match_glyphs(res, _ACH, allowed="%")
     v = _ach_value(m)
     prev_ach = prev_rank = prev_dx = None
@@ -640,10 +705,12 @@ def read_intro_scored(frame: np.ndarray, layout: Layout,
         prev_ach = v if v > 0.0 else None
     elif res:
         ctx.optional_missing("prev_achievement")
+        ctx.field_conf["prev_dx_score"] = 0.0   # not read without a previous record
     if prev_ach is not None:
         prev_rank = rank_for(prev_ach)
         # "1234/ 2345": the numerator is the leading run of digits
-        lead = leading_digits(ctx.field(frame, layout, "intro_prev_dx", DIGITS + "/", off))
+        lead = leading_digits(ctx.field(frame, layout, "intro_prev_dx", DIGITS + "/", off,
+                                        "prev_dx_score"))
         if lead and ctx.accept([g[1] for g in lead], 0, "prev_dx_score"):
             prev_dx = int("".join(g[0] for g in lead))
         else:
@@ -653,7 +720,7 @@ def read_intro_scored(frame: np.ndarray, layout: Layout,
                      chart_type=chart_type(frame, layout, off), prev_achievement=prev_ach,
                      prev_rank=prev_rank, prev_dx_score=prev_dx,
                      jacket=crop(frame, region(layout, "main.intro_jacket", off)).copy())
-    return info, ctx.confidence
+    return info, ctx.confidence, ctx.doubtful
 
 
 def read_intro(frame: np.ndarray, layout: Layout) -> IntroInfo:
