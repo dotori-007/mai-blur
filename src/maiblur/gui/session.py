@@ -221,6 +221,28 @@ class Session:
                 "frames": [_jpeg_uri(c) for c in cams],
                 "detector": self.detector() is not None}
 
+    def record_frames(self, gi: int, si: int) -> dict:
+        """Game-screen crops of the result and intro screens, to type values from."""
+        from .. import analyze as an
+        seg = self.a.games[gi][si].segment
+        want = [("결과 화면", (seg.result_times or [seg.result_start])[-1])]
+        if seg.intro_times:
+            want.append(("곡 시작 화면", seg.intro_times[len(seg.intro_times) // 2]))
+        src = an.FrameSource(self.a.inputs)
+        frames = []
+        try:
+            for label, t in want:
+                f = src.get(t) if t is not None else None
+                if f is not None:
+                    frames.append({"label": label, "src": _jpeg_uri(crop(f, self.layout.main))})
+        except (ValueError, OSError):
+            return {"ok": False, "error": "녹화 파일을 열 수 없습니다. 파일이 옮겨졌는지 확인하세요."}
+        finally:
+            src.close()
+        if not frames:
+            return {"ok": False, "error": "녹화에서 이 곡의 화면을 읽지 못했습니다."}
+        return {"ok": True, "frames": frames}
+
     def start_suggest(self) -> dict:
         if self.detector() is None:
             return {"ok": False, "error": "얼굴 인식 모델을 받지 못했습니다(인터넷 확인)."}
@@ -268,19 +290,15 @@ class Session:
         det = self.detector() if cfg.faces else None
         if not cfg.regions and det is None:
             return {"ok": False, "error": "블러 영역이 없어 얼굴이 그대로 나옵니다."}
-        n_songs = sum(len(g) for g in self.a.games)
-        n_units = n_songs + (n_songs if mode in ("song", "both") else 0) + \
-            (len(self.a.games) if mode in ("game", "both") else 0)
-
         def fn(job: Job):
-            done = [0]
-
             def say(s: str):
                 job.text = s
-                if s.startswith(("곡 영상", "게임 영상")) or " 카드 " in s:
-                    done[0] += 1
-                    job.frac = min(0.99, done[0] / n_units)
-            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, det, say)
+
+            def frac(f: float):
+                job.frac = min(0.99, max(job.frac or 0.0, f))
+            job.frac = 0.0
+            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, det, say,
+                                  frac)
             job.frac, job.text = 1.0, "완료"
             return [{"name": f.name, "path": str(f), "size": f.stat().st_size} for f in files]
         return self._run("export", fn)

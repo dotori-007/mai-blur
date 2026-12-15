@@ -61,6 +61,7 @@ class Api:
     def get_value(self, gi, si, name): return self._s.get_value(gi, si, name)
     def set_value(self, gi, si, name, raw): return self._s.set_value(gi, si, name, raw)
     def keep_value(self, gi, si, name): return self._s.keep_value(gi, si, name)
+    def record_frames(self, gi, si): return self._s.record_frames(gi, si)
     def blur_init(self): return self._s.blur_init()
     def start_suggest(self): return self._s.start_suggest()
     def blur_save(self, regions, faces): return self._s.blur_save(regions, faces)
@@ -79,8 +80,21 @@ def main(debug: bool = False) -> int:
     api._window = webview.create_window("mai-blur", str(WEB / "index.html"), js_api=api,
                                         width=1320, height=900, min_size=(1100, 760),
                                         background_color="#F5F5F7")
+    api._window.events.closing += lambda: _on_closing(api)
     webview.start(_bind_drop, api._window, debug=debug)
     return 0
+
+
+def _on_closing(api: Api) -> bool:
+    """Closing mid-job: ask first, then stop FFmpeg so no orphan keeps running."""
+    from .. import render
+    if not api._s.job().get("running"):
+        return True
+    if not api._window.create_confirmation_dialog(
+            "작업 중", "아직 작업 중입니다. 중단하고 닫을까요?\n만들던 영상은 지워집니다."):
+        return False
+    render.cancel_all()
+    return True
 
 
 def _bind_drop(window) -> None:

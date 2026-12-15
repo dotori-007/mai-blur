@@ -4,6 +4,7 @@ Ties together faces.py (where faces are), cards.py (card images), render.py (FFm
 """
 from __future__ import annotations
 
+import re
 import tempfile
 from collections.abc import Callable
 from datetime import datetime
@@ -118,17 +119,42 @@ def _card_background(frame: np.ndarray, blur: BlurConfig, layout: Layout,
 
 def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: str,
            ffmpeg: Path, detector: FaceDetector | None = None,
-           progress: Progress | None = None) -> list[Path]:
-    """Write the videos (and chapter files) into out_dir; returns the files written."""
+           progress: Progress | None = None,
+           fraction: Callable[[float], None] | None = None) -> list[Path]:
+    """Write the videos (and chapter files) into out_dir; returns the files written.
+    fraction(0..1) follows the work: faces, cards, then the seconds FFmpeg has encoded."""
     if mode not in MODES:
         raise ValueError(f"내보내기 방식은 {', '.join(MODES)} 중 하나입니다: {mode!r}")
     say = progress or (lambda s: None)
+    frac = fraction or (lambda f: None)
+    faces_on = detector is not None and blur.faces
+    w_faces, w_cards = (0.15 if faces_on else 0.0), 0.05
+    w_enc = 1.0 - w_faces - w_cards
+    n_cards = sum(len(g) for g in a.games)
+    song_s = [[sum(render.clip_len(c) for c in render.plan_song(r, a.inputs, None).clips)
+               + render.CARD_S for r in g] for g in a.games]
+    total_s = sum((sum(g) if mode in ("song", "both") else 0)
+                  + (sum(g) + render.SUMMARY_S if mode in ("game", "both") else 0)
+                  for g in song_s) or 1.0
+    done_s = [0.0]
+
+    def encode(args: list[str], length: float) -> None:
+        base = done_s[0]
+        render.run_ffmpeg(args, lambda t: frac(w_faces + w_cards
+                                               + w_enc * min(base + t, base + length) / total_s))
+        done_s[0] = base + length
+
+    def face_say(s: str) -> None:
+        say(s)
+        m = re.search(r"(\d+)/(\d+)$", s)
+        if m:
+            frac(w_faces * int(m[1]) / int(m[2]))
     out_dir.mkdir(parents=True, exist_ok=True)
     encoder = render.pick_encoder(ffmpeg)
     say(f"인코더: {encoder}")
     tracks: list[FaceTrack] = []
-    if detector is not None and blur.faces:
-        dets = scan_spans(a.inputs, song_spans(a), detector, layout, FACE_FPS, say)
+    if faces_on:
+        dets = scan_spans(a.inputs, song_spans(a), detector, layout, FACE_FPS, face_say)
         tracks = [t for t in track_boxes(dets) if outside(t.box, blur.regions)]
         say(f"영역 밖 얼굴 구간 {len(tracks)}개")
     written: list[Path] = []
@@ -152,6 +178,7 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                 png = cards.render_png(cards.card_html(rec, bg_uri, art),
                                        tmpd / f"g{gi}_{si}_card.png")
                 card_pngs.append(png)
+                frac(w_faces + w_cards * (sum(map(len, a.games[:gi - 1])) + si + 1) / n_cards)
             stamp = a.wall(render.song_span(game[0])[0]) or datetime.now()
             base = stamp.strftime("%Y%m%d_%H%M")
             if mode in ("song", "both"):
@@ -161,8 +188,8 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                     out = out_dir / f"{name}.mp4"
                     say(f"곡 영상 {out.name}")
                     plan = render.plan_song(rec, a.inputs, card_pngs[si])
-                    render.run_ffmpeg(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks,
-                                                         out, encoder))
+                    encode(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks, out, encoder),
+                           song_s[gi - 1][si])
                     written.append(out)
             if mode in ("game", "both"):
                 bg_uri = (cards.write_image(last_bg, tmpd / f"g{gi}_sum_bg.png")
@@ -174,8 +201,8 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                                         [song_label(r) for r in game])
                 out = out_dir / f"{base}_G{gi}_game.mp4"
                 say(f"게임 영상 {out.name}")
-                render.run_ffmpeg(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks, out,
-                                                     encoder))
+                encode(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks, out, encoder),
+                       sum(song_s[gi - 1]) + render.SUMMARY_S)
                 chap = out.with_name(out.stem + "_chapters.txt")
                 chap.write_text(render.chapters_text(plan.chapters), encoding="utf-8")
                 written += [out, chap]

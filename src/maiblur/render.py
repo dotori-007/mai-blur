@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,7 +23,9 @@ from .records import SongRecord
 
 CARD_S = 4.0          # result card after each song
 SUMMARY_S = 5.0       # game summary at the end of a game video
-LEAD_S = 0.5          # kept before the intro / after the last result frame
+LEAD_S = 0.5          # kept before the intro
+RESULT_HOLD_S = 2.0   # result screen (score and rank in) before the card takes over
+AUDIO_FMT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
 FPS = 30
 SIZE = (1920, 1080)
 ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf")
@@ -63,8 +67,9 @@ class OutputPlan:
 def song_span(rec: SongRecord) -> tuple[float, float]:
     seg = rec.segment
     start = seg.intro_start if seg.intro_start is not None else seg.play_start
-    end = seg.result_end if seg.result_end is not None else seg.result_start
-    return max(0.0, start - LEAD_S), end + LEAD_S
+    if seg.result_start is not None:
+        return max(0.0, start - LEAD_S), seg.result_start + RESULT_HOLD_S
+    return max(0.0, start - LEAD_S), seg.result_end + LEAD_S
 
 
 def video_clips(inputs: list[InputFile], a: float, b: float) -> list[VideoClip]:
@@ -227,11 +232,11 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
             graph += lines
             graph.append(f"[{vout}]null[v{k}]")
             if audio(c.path):
-                graph.append(f"[{vi}:a]aresample=48000,aformat=channel_layouts=stereo[a{k}]")
+                graph.append(f"[{vi}:a]aresample=48000,{AUDIO_FMT}[a{k}]")
             else:
                 args += ["-f", "lavfi", "-t", f"{c.end - c.start:.3f}", "-i",
                          "anullsrc=channel_layout=stereo:sample_rate=48000"]
-                graph.append(f"[{n_in}:a]anull[a{k}]")
+                graph.append(f"[{n_in}:a]{AUDIO_FMT}[a{k}]")
                 n_in += 1
         else:
             args += ["-loop", "1", "-framerate", str(FPS), "-t", f"{c.duration:.3f}",
@@ -243,7 +248,7 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
             ai = n_in
             n_in += 1
             graph.append(f"[{vi}:v]{norm}[v{k}]")
-            graph.append(f"[{ai}:a]anull[a{k}]")
+            graph.append(f"[{ai}:a]{AUDIO_FMT}[a{k}]")
         labels.append(f"[v{k}][a{k}]")
     graph.append(f"{''.join(labels)}concat=n={len(plan.clips)}:v=1:a=1[vout][aout]")
     args += ["-filter_complex", ";".join(graph), "-map", "[vout]", "-map", "[aout]",
@@ -252,11 +257,48 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
     return args
 
 
-def run_ffmpeg(args: list[str]) -> None:
-    r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        tail = "\n".join(r.stderr.strip().splitlines()[-5:])
-        raise RuntimeError(f"FFmpeg 실패 (코드 {r.returncode}):\n{tail}")
+_ACTIVE: set[subprocess.Popen] = set()
+_CANCELLED: set[int] = set()
+
+
+def run_ffmpeg(args: list[str], on_time: Callable[[float], None] | None = None) -> None:
+    """Run FFmpeg; on_time(seconds written so far) while it encodes.  `cancel_all` (e.g. the
+    window closing) stops it and removes the half-written file."""
+    if on_time is not None:
+        args = [args[0], "-progress", "pipe:1", "-nostats", *args[1:]]
+    p = subprocess.Popen(args, stdout=subprocess.PIPE if on_time else subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    _ACTIVE.add(p)
+    errs: list[str] = []
+    reader = threading.Thread(target=lambda: errs.append(p.stderr.read()), daemon=True)
+    reader.start()
+    try:
+        if on_time is not None:
+            for line in p.stdout:
+                key, _, val = line.strip().partition("=")
+                if key == "out_time_us" and val.lstrip("-").isdigit() and int(val) >= 0:
+                    on_time(int(val) / 1e6)
+        p.wait()
+        reader.join()
+    finally:
+        _ACTIVE.discard(p)
+    err = errs[0] if errs else ""
+    if p.pid in _CANCELLED:
+        _CANCELLED.discard(p.pid)
+        Path(args[-1]).unlink(missing_ok=True)
+        raise RuntimeError("영상 만들기를 취소했습니다")
+    if p.returncode != 0:
+        tail = "\n".join(err.strip().splitlines()[-5:])
+        raise RuntimeError(f"FFmpeg 실패 (코드 {p.returncode}):\n{tail}")
+
+
+def cancel_all() -> int:
+    """Kill every FFmpeg started by run_ffmpeg; returns how many were running."""
+    procs = list(_ACTIVE)
+    for p in procs:
+        _CANCELLED.add(p.pid)
+        p.kill()
+    return len(procs)
 
 
 def safe_name(s: str, limit: int = 60) -> str:

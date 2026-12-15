@@ -142,7 +142,7 @@ function songHTML(r) {
       <div class="ach">${esc(r.achievement ?? "–")}</div>
       <div class="rank">${esc(r.rank ?? "")}</div>
       <button class="more" title="다른 값 고치기" aria-label="다른 값 고치기">✎</button>
-      ${fixes ? `<div class="fixes">${fixes}</div>` : ""}
+      ${fixes ? `<div class="fixes">${fixes}<button class="srcbtn">원본 보기</button></div>` : ""}
     </div>`;
 }
 
@@ -163,16 +163,40 @@ async function applyFix(row, name, raw, keep) {
     if (m) m.textContent = r.error; else toast(r.error);
     return;
   }
-  const tmp = document.createElement("div");
-  tmp.innerHTML = songHTML(r.record);
-  row.replaceWith(tmp.firstElementChild);
+  replaceRow(row, r.record);
   setSummary(r.summary);
+}
+
+function replaceRow(row, rec) {             // keeps the source frames open while fixing
+  const tmp = document.createElement("div");
+  tmp.innerHTML = songHTML(rec);
+  const fresh = tmp.firstElementChild, view = row.querySelector(".srcview");
+  if (view) fresh.appendChild(view);
+  row.replaceWith(fresh);
+  return fresh;
+}
+
+async function toggleSource(row, force) {
+  const old = row.querySelector(".srcview");
+  if (old) { if (!force) old.remove(); return; }
+  const view = document.createElement("div");
+  view.className = "srcview";
+  view.innerHTML = `<span class="sub">원본 화면 불러오는 중…</span>`;
+  row.appendChild(view);
+  const r = await api().record_frames(+row.dataset.gi, +row.dataset.si);
+  view.innerHTML = r.ok
+    ? r.frames.map((f) => `<figure><img src="${f.src}" alt="${esc(f.label)}"><figcaption>${esc(f.label)}</figcaption></figure>`).join("")
+    : `<span class="sub">${esc(r.error)}</span>`;
 }
 
 $("#songs").addEventListener("click", async (ev) => {
   const row = ev.target.closest(".song");
   if (!row) return;
-  if (ev.target.classList.contains("ok")) {
+  if (ev.target.matches(".srcview img")) {
+    ev.target.classList.toggle("zoom");
+  } else if (ev.target.classList.contains("srcbtn")) {
+    toggleSource(row);
+  } else if (ev.target.classList.contains("ok")) {
     const fix = ev.target.closest(".fix");
     applyFix(row, fix.dataset.name, fix.querySelector("input").value, false);
   } else if (ev.target.classList.contains("more")) {
@@ -183,7 +207,8 @@ $("#songs").addEventListener("click", async (ev) => {
     ed.className = "editor-row field";
     ed.innerHTML = `<select>${r.fields.map((f) => `<option value="${esc(f.name)}">${esc(f.label)}</option>`).join("")}</select>
       <input placeholder="새 값"><button class="btn primary">바꾸기</button><em class="msg" style="color:var(--warn);font-size:12px"></em>`;
-    row.appendChild(ed);
+    row.insertBefore(ed, row.querySelector(".srcview"));
+    toggleSource(row, true);
     const sel = ed.querySelector("select"), inp = ed.querySelector("input");
     const fill = async () => { inp.value = await api().get_value(r.gi, r.si, sel.value); };
     sel.onchange = fill;
@@ -191,9 +216,7 @@ $("#songs").addEventListener("click", async (ev) => {
     ed.querySelector("button").onclick = async () => {
       const res = await api().set_value(r.gi, r.si, sel.value, inp.value);
       if (!res.ok) return (ed.querySelector(".msg").textContent = res.error);
-      const tmp = document.createElement("div");
-      tmp.innerHTML = songHTML(res.record);
-      row.replaceWith(tmp.firstElementChild);
+      replaceRow(row, res.record);
       setSummary(res.summary);
       toast("바꿨습니다");
     };

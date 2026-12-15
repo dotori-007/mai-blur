@@ -216,3 +216,12 @@ button.tile:disabled { cursor: default; opacity: .4; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 
 [hidden] { display: none !important; }
+
+/* source frames shown while typing a value */
+.srcbtn { border: 0; background: none; color: var(--accent); font: 600 13px var(--font-body, inherit); cursor: pointer; padding: 6px 4px; }
+.srcview { grid-column: 2 / -1; display: flex; gap: 12px; flex-wrap: wrap; }
+.srcview figure { margin: 0; }
+.srcview img { display: block; height: 300px; border-radius: 14px; background: #000; }
+.srcview figcaption { font-size: 12px; color: var(--ink-muted); margin-top: 4px; }
+.srcview img { height: 420px; cursor: zoom-in; }
+.srcview img.zoom { height: min(80vh, 900px); cursor: zoom-out; }
