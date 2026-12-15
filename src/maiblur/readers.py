@@ -755,7 +755,7 @@ def read_intro_detail(frame: np.ndarray, layout: Layout,
     if CHART_BLUE_DOUBT[0] <= blue <= CHART_BLUE_DOUBT[1]:
         ctx.penalize(P_COLOUR, f"chart badge blue {blue:.2f}", ["chart_type"])
 
-    # the intro_level font has only seen 0-4 and "+" (no 5-9): an unreadable level is a
+    # the intro_level font has only seen 0-5, "+" and "?" (no 6-9): an unreadable level is a
     # doubtful None, not a lost intro (track, chart, record, jacket).  Re:MASTER cards show
     # purple digits on white; only then is the purple rule used (MASTER cards are purple
     # themselves, so a fallback would read card pixels as digits)
