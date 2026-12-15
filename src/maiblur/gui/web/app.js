@@ -111,10 +111,148 @@ $("#open-prev").onclick = async () => {
   const r = await api().open_analysis(p);
   if (!r.ok) return toast(r.error);
   if (r.missing && r.missing.length) toast(`녹화 파일이 없습니다: ${r.missing.join(", ")}`, 6000);
+  else if (r.note) toast(r.note, 6000);
+  fillLayouts();
   $("#rec-state").textContent = "불러옴";
   $("#rec-text").textContent = r.path;
   toReviewOrBlur();
 };
+
+// ------------------------------------------------------------------ 1b. screen layout
+async function fillLayouts(res) {
+  const r = res || await api().layouts();
+  if (!r.ok) return toast(r.error);
+  $("#layout-sel").innerHTML = r.layouts.map((l) =>
+    `<option value="${esc(l.name)}"${l.name === r.current ? " selected" : ""}>${esc(l.builtin ? `${l.name} (기본)` : l.name)}</option>`).join("");
+}
+$("#layout-sel").onchange = async (ev) => {
+  const r = await api().set_layout(ev.target.value);
+  if (!r.ok) { toast(r.error); return fillLayouts(); }
+  Blur.loaded = false;                       // the camera panel moved: new editor frames
+  toast(`화면 배치: ${r.current}`);
+};
+
+const PANEL = { main: ["메인", "#0066FF"], sub: ["서브", "#FF9F0A"], camera: ["카메라", "#30D158"] };
+const Lay = {
+  imgs: [], cur: 0, panels: {}, sel: "main", aspect: 16 / 9, drag: null, HANDLE: 12,
+  async open() {
+    if (!S.paths.length) return toast("녹화 파일을 먼저 넣어 주세요");
+    $("#layout-new").disabled = true;
+    const r = await api().layout_frames(S.paths);
+    $("#layout-new").disabled = false;
+    if (!r.ok) return toast(r.error);
+    this.aspect = r.aspect;
+    this.panels = JSON.parse(JSON.stringify(r.panels));
+    this.imgs = await Promise.all(r.frames.map((src) => new Promise((ok) => {
+      const im = new Image(); im.onload = () => ok(im); im.src = src;
+    })));
+    this.cur = Math.floor(this.imgs.length / 2);
+    $("#lthumbs").innerHTML = r.frames.map((src, i) => `<img src="${src}" data-i="${i}" alt="장면 ${i + 1}"${i === this.cur ? ' class="on"' : ""}>`).join("");
+    $("#layout-name").value = "";
+    this.pick("main");
+    $("#layout-dlg").showModal();
+    requestAnimationFrame(() => this.draw());
+  },
+  pick(k) {
+    this.sel = k;
+    $$("#layout-legend button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.panel === k)));
+    this.draw();
+  },
+  box() {
+    const cv = $("#lcv"), W = cv.clientWidth, H = cv.clientHeight;
+    let w = W, h = W / this.aspect;
+    if (h > H) { h = H; w = H * this.aspect; }
+    return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+  },
+  draw() {
+    const cv = $("#lcv"), dpr = devicePixelRatio || 1;
+    if (!cv.clientWidth) return;
+    cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
+    const g = cv.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const b = this.box(), im = this.imgs[this.cur];
+    if (im) g.drawImage(im, b.x, b.y, b.w, b.h);
+    const order = Object.keys(PANEL).filter((k) => k !== this.sel).concat(this.sel);
+    for (const k of order) {
+      const r = this.panels[k], [label, col] = PANEL[k], on = k === this.sel;
+      const x = b.x + r.x * b.w, y = b.y + r.y * b.h, w = r.w * b.w, h = r.h * b.h;
+      g.fillStyle = col + (on ? "22" : "10"); g.fillRect(x, y, w, h);
+      g.lineWidth = on ? 3 : 2; g.strokeStyle = col; g.strokeRect(x, y, w, h);
+      g.font = "700 13px Pretendard, sans-serif";
+      const tw = g.measureText(label).width + 14;
+      g.fillStyle = col; g.fillRect(x, y, tw, 22);
+      g.fillStyle = "#fff"; g.fillText(label, x + 7, y + 15);
+      if (on) [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].forEach(([hx, hy]) => {
+        g.beginPath(); g.arc(hx, hy, 6, 0, Math.PI * 2); g.fillStyle = "#fff"; g.fill();
+        g.lineWidth = 2; g.strokeStyle = col; g.stroke();
+      });
+    }
+  },
+  rel(ev) {
+    const b = this.box(), rc = $("#lcv").getBoundingClientRect();
+    return { x: (ev.clientX - rc.left - b.x) / b.w, y: (ev.clientY - rc.top - b.y) / b.h, b };
+  },
+  down(ev) {
+    const p = this.rel(ev), hx = this.HANDLE / p.b.w, hy = this.HANDLE / p.b.h;
+    const inside = (r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+    const r = this.panels[this.sel];
+    const corners = { nw: [r.x, r.y], ne: [r.x + r.w, r.y], sw: [r.x, r.y + r.h], se: [r.x + r.w, r.y + r.h] };
+    for (const [c, [cx, cy]] of Object.entries(corners))
+      if (Math.abs(p.x - cx) < hx && Math.abs(p.y - cy) < hy) {
+        this.drag = { corner: c, start: { ...r }, p };
+        return $("#lcv").setPointerCapture(ev.pointerId);
+      }
+    const k = inside(r) ? this.sel : Object.keys(PANEL).find((q) => inside(this.panels[q]));
+    if (!k) return;
+    this.pick(k);
+    this.drag = { start: { ...this.panels[k] }, p };
+    $("#lcv").setPointerCapture(ev.pointerId);
+  },
+  move(ev) {
+    const d = this.drag;
+    if (!d) return;
+    const p = this.rel(ev), r = this.panels[this.sel], s = d.start, c = (v) => Math.min(1, Math.max(0, v));
+    if (!d.corner) {
+      r.x = Math.min(Math.max(0, s.x + p.x - d.p.x), 1 - s.w);
+      r.y = Math.min(Math.max(0, s.y + p.y - d.p.y), 1 - s.h);
+    } else {
+      let x0 = s.x, y0 = s.y, x1 = s.x + s.w, y1 = s.y + s.h;
+      if (d.corner.includes("w")) x0 = c(p.x); else x1 = c(p.x);
+      if (d.corner.includes("n")) y0 = c(p.y); else y1 = c(p.y);
+      Object.assign(r, { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) });
+    }
+    this.draw();
+  },
+  async save() {
+    const name = $("#layout-name").value.trim();
+    if (!name) { $("#layout-name").focus(); return toast("배치 이름을 넣어 주세요"); }
+    const r = await api().layout_save(name, this.panels);
+    if (!r.ok) return toast(r.error, 6000);
+    $("#layout-dlg").close();
+    Blur.loaded = false;
+    fillLayouts(r);
+    toast(`'${r.current}' 배치를 저장했습니다. 이 배치로 분석합니다`);
+  },
+};
+$("#layout-new").onclick = () => Lay.open();
+$("#layout-cancel").onclick = () => $("#layout-dlg").close();
+$("#layout-save").onclick = () => Lay.save();
+$("#layout-legend").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button");
+  if (b) Lay.pick(b.dataset.panel);
+});
+$("#lthumbs").addEventListener("click", (ev) => {
+  const i = ev.target.dataset.i;
+  if (i === undefined) return;
+  Lay.cur = +i;
+  $$("#lthumbs img").forEach((im) => im.classList.toggle("on", im === ev.target));
+  Lay.draw();
+});
+const lcv = $("#lcv");
+lcv.addEventListener("pointerdown", (e) => Lay.down(e));
+lcv.addEventListener("pointermove", (e) => Lay.move(e));
+lcv.addEventListener("pointerup", () => { Lay.drag = null; });
+new ResizeObserver(() => Lay.draw()).observe(lcv);
 
 // ------------------------------------------------------------------ 2. review
 const JROWS = ["tap", "hold", "slide", "touch", "break"], JCOLS = ["critical", "perfect", "great", "good", "miss"];
@@ -543,4 +681,4 @@ $("#outs").addEventListener("click", (ev) => {
   if (p) api().open_path(p);
 });
 
-window.addEventListener("pywebviewready", () => go("rec"));
+window.addEventListener("pywebviewready", () => { go("rec"); fillLayouts(); });

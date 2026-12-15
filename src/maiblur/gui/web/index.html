@@ -56,11 +56,19 @@
           <div class="label">전체 길이</div>
           <div class="big" id="len-files">0:00</div>
         </div>
-        <button class="tile blue c2" id="analyze" disabled>
+        <div class="tile c4" id="layout-tile">
+          <div class="label">화면 배치 · 녹화 화면에서 메인·서브·카메라가 놓인 자리</div>
+          <div class="layout-row">
+            <select id="layout-sel" aria-label="화면 배치"></select>
+            <button class="btn" id="layout-new">새 배치 만들기</button>
+          </div>
+          <div class="note">다른 오락실 녹화라면 녹화를 넣은 뒤 새 배치를 만드세요.</div>
+        </div>
+        <button class="tile blue c3" id="analyze" disabled>
           <div class="label">곡과 기록을 자동으로 읽습니다</div>
           <div class="go">분석 시작 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
         </button>
-        <button class="tile c2" id="open-prev">
+        <button class="tile c3" id="open-prev">
           <div class="label">이미 분석한 녹화라면</div>
           <div class="go" style="font-size:20px">분석 결과 열기</div>
         </button>
@@ -180,6 +188,26 @@
     </section>
   </main>
 </div>
+<dialog id="layout-dlg" aria-labelledby="layout-dlg-title">
+  <div class="dlg-head">
+    <div>
+      <h2 class="title" id="layout-dlg-title">새 화면 배치</h2>
+      <div class="sub">상자를 끌어 옮기고, 모서리를 끌어 각 화면의 테두리에 딱 맞추세요.</div>
+    </div>
+    <div class="legend" id="layout-legend">
+      <button data-panel="main" aria-pressed="true"><i style="background:#0066FF"></i>메인 게임 화면</button>
+      <button data-panel="sub" aria-pressed="false"><i style="background:#FF9F0A"></i>서브 화면</button>
+      <button data-panel="camera" aria-pressed="false"><i style="background:#30D158"></i>카메라</button>
+    </div>
+  </div>
+  <div class="dlg-stage"><canvas id="lcv"></canvas></div>
+  <div class="thumbs" id="lthumbs"></div>
+  <div class="dlg-foot">
+    <input id="layout-name" placeholder="배치 이름 (예: 홍대 ○○오락실)" maxlength="40">
+    <button class="btn ghost" id="layout-cancel">취소</button>
+    <button class="btn primary" id="layout-save">저장하고 쓰기</button>
+  </div>
+</dialog>
 <div class="toast" id="toast" role="status"></div>
 <script src="app.js"></script>
 </body>

@@ -6,6 +6,7 @@ export) runs on a worker thread; the page polls `job()`.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import threading
 import time
@@ -20,7 +21,7 @@ from ..analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, editable
                        field_value, free_path, is_pristine, load_analysis, save_analysis,
                        set_field, track_of)
 from ..inputs import discover_inputs
-from ..layout import Layout, crop, load_layout
+from ..layout import BUILTIN, PANELS, Layout, Rect, crop, list_layouts, load_layout, save_layout
 
 VIDEO_EXT = (".mp4", ".mkv", ".mov")
 DEFAULT_PRESET = "기본"
@@ -57,14 +58,83 @@ CANCELLED = "영상 만들기를 멈췄습니다. 다 만든 영상은 저장 �
 
 
 class Session:
-    def __init__(self, layout: str = "woorigame2", songdb_loader=None):
-        self.layout: Layout = load_layout(layout)
+    def __init__(self, layout: str | None = None, songdb_loader=None):
+        name = layout or self._settings().get("layout", BUILTIN)
+        try:
+            self.layout: Layout = load_layout(name)
+        except (ValueError, OSError, KeyError, TypeError):     # deleted or broken: built-in
+            self.layout = load_layout(BUILTIN)
         self.a: Analysis | None = None
         self.path: Path | None = None
         self.songdb = None
         self._songdb_loader = songdb_loader
         self.job_ = Job()
         self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------ layouts
+    @staticmethod
+    def _settings_path() -> Path:
+        return blur.data_dir() / "settings.json"
+
+    @classmethod
+    def _settings(cls) -> dict:
+        try:
+            return json.loads(cls._settings_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    @classmethod
+    def _remember(cls, **kv) -> None:
+        d = cls._settings() | kv
+        path = cls._settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+    def layouts(self) -> dict:
+        return {"ok": True, "layouts": list_layouts(), "current": self.layout.name}
+
+    def set_layout(self, name: str) -> dict:
+        try:
+            self.layout = load_layout(name)
+        except (ValueError, OSError, KeyError, TypeError) as e:
+            return {"ok": False, "error": f"화면 배치를 불러오지 못했습니다: {e}"}
+        self._remember(layout=self.layout.name)
+        return self.layouts()
+
+    def layout_frames(self, paths: list[str], n: int = 5) -> dict:
+        """A few scenes of the first recording (to draw the panels on) + the current panels."""
+        try:
+            f = discover_inputs([Path(p) for p in paths])[0]
+        except (ValueError, OSError, IndexError):
+            return {"ok": False, "error": "녹화 파일을 먼저 넣어 주세요."}
+        cap = cv2.VideoCapture(str(f.path))
+        frames, aspect = [], 16 / 9
+        try:
+            for k in range(n):
+                cap.set(cv2.CAP_PROP_POS_MSEC, f.duration_s * (0.15 + 0.7 * k / (n - 1)) * 1000)
+                ok, img = cap.read()
+                if not ok:
+                    continue
+                h, w = img.shape[:2]
+                aspect = w / h
+                frames.append(_jpeg_uri(cv2.resize(img, (1280, round(1280 * h / w)))))
+        finally:
+            cap.release()
+        if not frames:
+            return {"ok": False, "error": "녹화에서 장면을 읽지 못했습니다."}
+        lay = self.layout
+        return {"ok": True, "frames": frames, "aspect": aspect, "name": lay.name,
+                "panels": {k: vars(getattr(lay, k)) for k in PANELS}}
+
+    def layout_save(self, name: str, panels: dict) -> dict:
+        try:
+            rects = {k: Rect(*(float(panels[k][c]) for c in "xywh")) for k in PANELS}
+            save_layout(name, rects["main"], rects["sub"], rects["camera"])
+        except (KeyError, TypeError) as e:
+            return {"ok": False, "error": f"화면 세 개를 모두 그려 주세요 ({e})"}
+        except (ValueError, OSError) as e:
+            return {"ok": False, "error": str(e)}
+        return self.set_layout(name.strip())
 
     # ------------------------------------------------------------------ jobs
     def job(self) -> dict:
@@ -149,9 +219,15 @@ class Session:
             self.a, self.path = load_analysis(Path(path)), Path(path)
         except (OSError, ValueError) as e:
             return {"ok": False, "error": str(e)}
+        note = None
+        try:                                   # crops and blur need the layout it was read with
+            self.layout = load_layout(self.a.layout)
+        except (ValueError, OSError, KeyError, TypeError):
+            note = f"이 분석의 화면 배치 '{self.a.layout}'이(가) 없어 '{self.layout.name}'로 봅니다."
         missing = [f.path.name for f in self.a.inputs if not Path(f.path).exists()]
         out = self.summary()
         out["missing"] = missing
+        out["layout"], out["note"] = self.layout.name, note
         return out
 
     # ------------------------------------------------------------------ review

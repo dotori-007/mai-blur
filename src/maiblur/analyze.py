@@ -65,6 +65,7 @@ class Analysis:
     inputs: list[InputFile]
     games: list[list[SongRecord]]
     skipped: list[SongSegment] = field(default_factory=list)
+    layout: str = "woorigame2"        # the screen layout it was read with
 
     @property
     def t0(self) -> datetime | None:
@@ -375,7 +376,7 @@ def analyze(paths: list[Path], layout: Layout, songdb: SongDB | None,
             progress("result", n, n)
     finally:
         src.close()
-    return Analysis(files, games, skipped)
+    return Analysis(files, games, skipped, layout.name)
 
 
 def _covered(files: list[InputFile], t: float) -> float:
@@ -760,7 +761,7 @@ def save_analysis(a: Analysis, path: Path) -> None:
     base = path.parent
     stem = re.sub(r"[^\w\-]", "_", path.stem)
     d = {
-        "format": FORMAT, "version": VERSION,
+        "format": FORMAT, "version": VERSION, "layout": a.layout,
         "inputs": [{"path": str(f.path), "start": f.start.isoformat(sep=" "),
                     "duration_s": f.duration_s, "offset_s": f.offset_s} for f in a.inputs],
         "games": [[_record_to_json(a, rec, base, f"{ASSET_DIR}/{stem}_g{gi}_s{si}")
@@ -1012,4 +1013,7 @@ def load_analysis(path: Path) -> Analysis:
         games.append([_record_from(R, rec, f"games[{gi}][{si}]") for si, rec in enumerate(g)])
     skipped = [_segment_from(R, s, f"skipped[{k}]")
                for k, s in enumerate(R.list(d, "skipped", ""))]
-    return Analysis(inputs, games, skipped)
+    lay = d.get("layout", "woorigame2")
+    if not isinstance(lay, str) or not lay.strip():
+        R.fail("layout", "화면 배치 이름(문자열)이어야 합니다")
+    return Analysis(inputs, games, skipped, lay)

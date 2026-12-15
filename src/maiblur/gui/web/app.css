@@ -248,3 +248,23 @@ button.tile:disabled { cursor: default; opacity: .4; }
         place-items: center; background: rgba(255,255,255,.12); color: #fff; cursor: pointer; }
 .xbtn:hover { background: #FF3B30; }
 .xbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.layout-row { display: flex; gap: 8px; margin-top: auto; }
+.layout-row select { flex: 1; min-width: 0; border: var(--border-w) solid var(--border); padding: 9px 12px;
+  border-radius: var(--radius-sm); background: var(--surface); font: inherit; }
+#layout-tile .note { margin-top: 8px; }
+#layout-dlg { width: min(1240px, 94vw); max-height: 94vh; border: 0; border-radius: var(--radius);
+  padding: 22px; box-shadow: 0 30px 80px rgba(0,0,0,.35); display: none; flex-direction: column; gap: 12px; }
+#layout-dlg[open] { display: flex; }
+#layout-dlg::backdrop { background: rgba(10,10,20,.55); }
+.dlg-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.legend { display: flex; gap: 6px; }
+.legend button { display: flex; align-items: center; gap: 7px; border: var(--border-w) solid var(--border);
+  background: var(--surface); padding: 7px 12px; border-radius: 99px; font: inherit; font-size: 13px; cursor: pointer; }
+.legend button i { width: 10px; height: 10px; border-radius: 3px; }
+.legend button[aria-pressed="true"] { border-color: var(--ink); font-weight: 700; }
+.dlg-stage { position: relative; height: min(60vh, 620px); background: #0B0B0E; border-radius: var(--radius-sm); overflow: hidden; }
+.dlg-stage canvas { width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+.dlg-foot { display: flex; gap: 8px; }
+.dlg-foot input { flex: 1; border: var(--border-w) solid var(--border); padding: 9px 12px; border-radius: var(--radius-sm); font: inherit; }
+#lthumbs { margin: 0; }

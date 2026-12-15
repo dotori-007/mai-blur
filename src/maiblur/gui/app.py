@@ -54,6 +54,10 @@ class Api:
     # everything else goes straight to the session
     def describe_inputs(self, paths): return self._s.describe_inputs(paths)
     def start_analyze(self, paths): return self._s.start_analyze(paths)
+    def layouts(self): return self._s.layouts()
+    def set_layout(self, name): return self._s.set_layout(name)
+    def layout_frames(self, paths): return self._s.layout_frames(paths)
+    def layout_save(self, name, panels): return self._s.layout_save(name, panels)
     def open_analysis(self, path): return self._s.open_analysis(path)
     def job(self): return self._s.job()
     def summary(self): return self._s.summary()
