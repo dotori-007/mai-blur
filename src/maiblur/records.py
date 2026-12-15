@@ -39,7 +39,7 @@ class IntroInfo:
     track: int
     track_total: int | None
     difficulty: Difficulty
-    level: str
+    level: str | None          # None: unreadable (doubtful)
     chart_type: ChartType
     prev_achievement: float | None
     prev_rank: str | None
@@ -114,14 +114,26 @@ DIFFICULTY_REFS_RGB: dict[Difficulty, list[tuple[int, int, int]]] = {
 }
 
 
+# Doubt rule for the colour classification.  The calibrated MASTER reads (6 fixture intros
+# of the two recordings + the 1080p spec sample) lie within 14 of a MASTER reference, and
+# their nearest other difficulty is >= 84 further away.  A read can move by that spread s
+# towards another reference, changing both distances by up to s, so the ranking is only
+# trusted when the runner-up is more than 2 * 14 ~ 30 further away than the winner.
+DIFFICULTY_MIN_MARGIN = 30.0
+
+
+def classify_difficulty_detail(bgr: tuple[int, int, int]) -> tuple[Difficulty, float]:
+    """Nearest reference colour (Euclidean in BGR) -> (difficulty, margin): how much further
+    the nearest *other* difficulty is.  Below DIFFICULTY_MIN_MARGIN the read is doubtful."""
+    b, g, r = bgr
+    dist: dict[Difficulty, float] = {}
+    for diff, refs in DIFFICULTY_REFS_RGB.items():
+        dist[diff] = min(math.sqrt((r - rr) ** 2 + (g - rg) ** 2 + (b - rb) ** 2)
+                         for rr, rg, rb in refs)
+    ranked = sorted(dist, key=dist.get)
+    return ranked[0], dist[ranked[1]] - dist[ranked[0]]
+
+
 def classify_difficulty(bgr: tuple[int, int, int]) -> Difficulty:
     """Nearest reference colour (Euclidean in BGR) -> difficulty."""
-    b, g, r = bgr
-    best, best_d = None, math.inf
-    for diff, refs in DIFFICULTY_REFS_RGB.items():
-        for rr, rg, rb in refs:
-            d = (r - rr) ** 2 + (g - rg) ** 2 + (b - rb) ** 2
-            if d < best_d:
-                best, best_d = diff, d
-    assert best is not None
-    return best
+    return classify_difficulty_detail(bgr)[0]

@@ -5,7 +5,8 @@ Pass order (one decode of every input, then seeks only to the frames that are re
 1. classify every input at 2 fps (sampler.classify_all) and segment without track numbers;
 2. read each song's intro from settled intro frames (>= INTRO_SETTLE_S after the first intro
    sample, later samples first - the plate animates in) and put the track numbers into the
-   samples;
+   samples; read the sub monitor's "TRACK n/m" once per PLAY run into the play samples
+   (songs recorded from mid-play get a track, and a track change splits songs);
 3. segment again, so track numbers split songs and games correctly;
 4. read each complete song's result from the last stable frame of its result window,
    identify the song by its jacket (intro jacket, else the result-screen jacket), and fall
@@ -32,8 +33,8 @@ from .layout import Layout
 from .records import (JUDGEMENT_COLS, JUDGEMENT_ROWS, ChartType, Difficulty, IntroInfo,
                       Judgements, ResultInfo, SongRecord, rank_for)
 from .sampler import classify_all
-from .screens import ScreenClassifier
-from .segment import SongSegment, segment
+from .screens import ScreenClassifier, ScreenKind
+from .segment import MAX_GAP, Sample, SongSegment, segment, smooth
 from .songdb import SongDB
 
 FORMAT = "maiblur-analysis"
@@ -47,7 +48,8 @@ Progress = Callable[[str, float, float], None]   # (stage, done, total)
 
 # Doubtful-field names (readers.read_*_detail + "title") -> label, in prompt / note order.
 FIELD_LABELS: dict[str, str] = {
-    "title": "곡명", "track": "트랙 번호", "track_total": "총 트랙 수", "level": "레벨",
+    "title": "곡명", "track": "트랙 번호", "track_total": "총 트랙 수",
+    "chart_type": "보면 종류", "difficulty": "난이도", "level": "레벨",
     "achievement": "달성률", "combo": "콤보", "fast": "FAST", "late": "LATE",
     "dx_score": "DX 점수", "rating": "레이팅", "prev_achievement": "이전 최고",
     "prev_dx_score": "이전 최고 DX 점수",
@@ -186,21 +188,52 @@ def _read_my_best(back: list[tuple[float, np.ndarray]], layout: Layout
     return best
 
 
-def _identify(songdb: SongDB | None, jacket: np.ndarray | None, intro: IntroInfo | None):
-    """-> (song_id, title, confidence, needs_confirmation, alternatives, cover)."""
+def _identify(songdb: SongDB | None, jacket: np.ndarray | None, intro: IntroInfo | None,
+              doubtful: set[str] = frozenset()):
+    """-> (song_id, title, confidence, needs_confirmation, alternatives, cover).  Doubtful
+    chart fields are not used to filter the candidates."""
     if songdb is None or not songdb.songs or jacket is None:
         return None, None, None, False, [], None
-    m = songdb.match_jacket_detail(
-        jacket, intro.chart_type if intro else None, intro.difficulty if intro else None,
-        intro.level if intro else None)
+
+    def sure(name):
+        return getattr(intro, name) if intro is not None and name not in doubtful else None
+    m = songdb.match_jacket_detail(jacket, sure("chart_type"), sure("difficulty"), sure("level"))
     alts = [(s.id, s.title, round(float(sc), 4)) for s, sc in m.alternatives]
     if m.song is None:
         return None, None, 0.0, True, alts, None
     return m.song.id, m.song.title, m.confidence, m.needs_confirmation, alts, songdb.cover(m.song)
 
 
+def _tag_play_tracks(src: FrameSource, samples: list[Sample], layout: Layout) -> None:
+    """Sub-monitor track number into the samples of every PLAY run (smoothed kinds, split at
+    recording gaps): the middle frame, then a quarter and three quarters in, until one reads
+    (readers.read_sub_track only returns sure reads)."""
+    kinds = [s.kind for s in smooth(samples)]
+    i = 0
+    while i < len(samples):
+        if kinds[i] != ScreenKind.PLAY:
+            i += 1
+            continue
+        j = i + 1
+        while (j < len(samples) and kinds[j] == ScreenKind.PLAY
+               and samples[j].t - samples[j - 1].t <= MAX_GAP):
+            j += 1
+        n = j - i
+        for k in dict.fromkeys((n // 2, n // 4, 3 * n // 4)):
+            got = None
+            for _, img in src.frames([samples[i + k].t]):
+                got = readers.read_sub_track(img, layout)
+            if got is not None:
+                for s in samples[i:j]:
+                    s.track = got[0]
+                break
+        i = j
+
+
 def _build_record(src: FrameSource, seg: SongSegment, intro: _IntroRead | None,
-                  layout: Layout, songdb: SongDB | None) -> SongRecord | None:
+                  layout: Layout, songdb: SongDB | None,
+                  track_read: bool = False) -> SongRecord | None:
+    """track_read: seg.track was read from the frames (not inferred from neighbours)."""
     res = _read_result(src, seg, layout)
     if res is None:
         return None
@@ -212,7 +245,7 @@ def _build_record(src: FrameSource, seg: SongSegment, intro: _IntroRead | None,
         info = intro.info
         doubtful |= intro.doubtful
         confs.append(intro.confidence)
-    else:
+    elif not track_read:
         doubtful.add("track")
     # previous best: the intro plate, else (missing / doubtful) the result screen's MY BEST
     if info is None or "prev_achievement" in doubtful:
@@ -229,7 +262,7 @@ def _build_record(src: FrameSource, seg: SongSegment, intro: _IntroRead | None,
             if info is not None and info.prev_achievement is None and v is not None:
                 info.prev_achievement, info.prev_rank = v, rank_for(v)
     jacket = info.jacket if info is not None else readers.read_result_jacket(frame, layout)
-    sid, title, mconf, confirm, alts, cover = _identify(songdb, jacket, info)
+    sid, title, mconf, confirm, alts, cover = _identify(songdb, jacket, info, doubtful)
     if mconf is not None:
         confs.append(mconf)
         if confirm:
@@ -283,6 +316,7 @@ def analyze(paths: list[Path], layout: Layout, songdb: SongDB | None,
             for s in samples:
                 if s.t in times:
                     s.track = r.info.track
+        _tag_play_tracks(src, samples, layout)
         if progress:
             progress("intro", len(first), len(first))
         games_seg = segment(samples)
@@ -295,6 +329,7 @@ def analyze(paths: list[Path], layout: Layout, songdb: SongDB | None,
                 r = intros.get(seg.intro_start) if seg.intro_start is not None else None
                 if r is not None and seg.track is None:
                     seg.track = r.info.track
+            read = {id(seg) for seg in g.songs if seg.track is not None}
             _infer_tracks(g.songs)
             recs = []
             for seg in g.songs:
@@ -303,7 +338,8 @@ def analyze(paths: list[Path], layout: Layout, songdb: SongDB | None,
                 done += 1
                 rec = None
                 if seg.complete:
-                    rec = _build_record(src, seg, intros.get(seg.intro_start), layout, songdb)
+                    rec = _build_record(src, seg, intros.get(seg.intro_start), layout, songdb,
+                                        track_read=id(seg) in read)
                 if rec is None:
                     skipped.append(seg)
                 else:
@@ -364,7 +400,9 @@ def _row(rec: SongRecord) -> list[str]:
     title = (rec.title or "?") + _q(rec, "title")
     if rec.intro is not None:
         i = rec.intro
-        chart = f"{i.chart_type.value} {i.difficulty.value} {i.level}{_q(rec, 'level')}"
+        level = i.level if i.level is not None else ("" if "level" in rec.doubtful else "-")
+        chart = (f"{i.chart_type.value}{_q(rec, 'chart_type')} "
+                 f"{i.difficulty.value}{_q(rec, 'difficulty')} {level}{_q(rec, 'level')}")
     else:
         chart = "-"
     r = rec.result
@@ -445,6 +483,16 @@ def format_table(a: Analysis) -> str:
 # ---------------------------------------------------------------- field edits
 
 _LEVEL_RE = re.compile(r"^\d{1,2}\+?$")
+INTRO_FIELDS = ("track_total", "chart_type", "difficulty", "level", "prev_dx_score")
+_DIFFICULTY_NAMES = {d.value: d for d in Difficulty} | {"RE:MASTER": Difficulty.REMASTER,
+                                                         "RE MASTER": Difficulty.REMASTER}
+_CHART_NAMES = {"STD": ChartType.STD, "STANDARD": ChartType.STD, "SD": ChartType.STD,
+                "DX": ChartType.DX, "DELUXE": ChartType.DX}
+
+
+def editable_fields(rec: SongRecord) -> list[str]:
+    """Field names the user may change for this record (intro fields need an intro)."""
+    return [f for f in FIELD_LABELS if rec.intro is not None or f not in INTRO_FIELDS]
 
 
 def _parse_ach(raw: str, allow_none: bool = False) -> float | None:
@@ -492,24 +540,55 @@ def field_value(rec: SongRecord, name: str) -> str:
         return f"{r.achievement:.4f}"
     if name == "dx_score":
         return "" if r.dx_score is None else f"{r.dx_score}/{r.dx_score_max}"
+    if name in ("difficulty", "chart_type"):
+        return "" if i is None else getattr(i, name).value
     obj = i if name in ("track_total", "level", "prev_dx_score") else r
     v = getattr(obj, name, None) if obj is not None else None
     return "-" if v is None and name in ("combo", "prev_dx_score") else ("" if v is None else str(v))
 
 
-def set_field(rec: SongRecord, name: str, raw: str) -> None:
+def _set_song(rec: SongRecord, song_id: str | None, title: str, songdb) -> None:
+    """Change the identified song; the album art follows it (from the song DB; None when
+    it cannot be had - plan B then has no art rather than the wrong song's)."""
+    if song_id != rec.song_id or song_id is None:
+        song = None
+        if song_id is not None and songdb is not None:
+            song = next((s for s in getattr(songdb, "songs", []) if getattr(s, "id", None)
+                         == song_id), None)
+        rec.cover = songdb.cover(song) if song is not None else None
+    rec.song_id, rec.title = song_id, title
+
+
+def set_field(rec: SongRecord, name: str, raw: str, songdb: SongDB | None = None) -> None:
     """Validate and apply a typed value (ValueError with a Korean message when invalid).
-    Does not touch `doubtful` / `edited`."""
+    Does not touch `doubtful` / `edited`.  `songdb` supplies the cover of a newly chosen
+    song."""
     i, r = rec.intro, rec.result
     raw = raw.strip()
+    if name in INTRO_FIELDS and i is None:
+        raise ValueError("곡 시작 화면이 녹화되지 않은 곡이라 이 값은 없습니다")
     if name == "title":
+        if not raw:
+            raise ValueError("곡명을 입력하세요")
         if raw.isdigit() and 1 <= int(raw) <= len(rec.alternatives):
-            rec.song_id, rec.title, _ = rec.alternatives[int(raw) - 1]
+            sid, title, _ = rec.alternatives[int(raw) - 1]
+            _set_song(rec, sid, title, songdb)
         elif raw.isdigit() and rec.alternatives:
             raise ValueError(f"1~{len(rec.alternatives)} 중에서 고르거나 곡명을 입력하세요")
         else:
             match = [a for a in rec.alternatives if a[1] == raw]
-            rec.song_id, rec.title = (match[0][0], raw) if match else (None, raw)
+            _set_song(rec, match[0][0] if match else None, raw, songdb)
+    elif name == "difficulty":
+        key = raw.upper()
+        if key not in _DIFFICULTY_NAMES:
+            raise ValueError(f"난이도는 {', '.join(d.value for d in Difficulty)} 중 하나입니다: "
+                             f"{raw!r}")
+        i.difficulty = _DIFFICULTY_NAMES[key]
+    elif name == "chart_type":
+        key = raw.upper()
+        if key not in _CHART_NAMES:
+            raise ValueError(f"보면 종류는 STD 또는 DX입니다: {raw!r}")
+        i.chart_type = _CHART_NAMES[key]
     elif name == "track":
         v = _parse_int(raw, 1, 99)
         if i is not None:
@@ -522,8 +601,7 @@ def set_field(rec: SongRecord, name: str, raw: str) -> None:
     elif name == "level":
         if not _LEVEL_RE.match(raw):
             raise ValueError(f"레벨은 13, 13+ 같은 형식이어야 합니다: {raw!r}")
-        if i is not None:
-            i.level = raw
+        i.level = raw
     elif name == "prev_achievement":
         v = _parse_ach(raw, allow_none=True)
         if i is not None:
@@ -780,8 +858,8 @@ def _record_from(R: _Reader, d, w) -> SongRecord:
     di = R.get(d, "intro", w)
     if di is not None:
         wi = f"{w}.intro"
-        level = R.str(di, "level", wi)
-        if not _LEVEL_RE.match(level):
+        level = R.str(di, "level", wi, none=True)      # null: unreadable
+        if level is not None and not _LEVEL_RE.match(level):
             R.fail(f"{wi}.level", f"13, 13+ 같은 형식이어야 합니다 (현재 {level!r})")
         prev = R.num(di, "prev_achievement", wi, 0, 101, none=True)
         prev = None if prev == 0.0 else prev

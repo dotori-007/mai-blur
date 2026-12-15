@@ -24,11 +24,13 @@ penalties for failed cross-checks) for `SongRecord.confidence`.  The `*_detail` 
 the set of *doubtful fields*: every value keeps its own confidence (its glyphs' minimum times
 the penalties attributed to it), and a field below CONFIDENCE_OK - or an optional field that
 came back None because it was unreadable - is doubtful.  Field names: "track", "track_total",
-"level", "prev_achievement", "prev_dx_score" (intro); "achievement", "combo", "fast", "late",
+"difficulty", "chart_type", "level", "prev_achievement", "prev_dx_score" (intro); "achievement", "combo", "fast", "late",
 "dx_score", "rating", "judgements.<row>.<col>" (result).  A rank-logo disagreement is charged
 to "achievement" (the rank is derived from it), a DX max that does not fit the table to
-"dx_score" and the (up to 3) weakest table cells, a combo badge disagreement to "combo".  Difficulty and chart type are colour
-tests without a confidence and are never reported doubtful.
+"dx_score" and the (up to 3) weakest table cells, a combo badge disagreement to "combo".
+Difficulty and chart type are colour tests: doubtful when the card-border colour is close to
+two reference colours (records.DIFFICULTY_MIN_MARGIN) or the badge's blue fraction lies
+between the DX and STD values (CHART_BLUE_DOUBT).
 """
 from __future__ import annotations
 
@@ -44,7 +46,8 @@ import numpy as np
 from .glyphs import GLYPH_ROOT, GlyphReader, main_cluster
 from .layout import Layout, Rect, crop, load_layout
 from .records import (JUDGEMENT_COLS, JUDGEMENT_ROWS, ChartType, IntroInfo, Judgements,
-                      ResultInfo, classify_difficulty, rank_for)
+                      ResultInfo, DIFFICULTY_MIN_MARGIN,
+                      classify_difficulty_detail, rank_for)
 
 RANK_ROOT = Path(__file__).parent / "assets" / "ranks"
 RANKS = ["SSS+", "SSS", "SS+", "SS", "S+", "S", "AAA", "AA", "A", "BBB", "BB", "B", "C", "D"]
@@ -60,6 +63,11 @@ P_IMPLAUSIBLE = 0.6        # an optional value (rating, DX, track total, prev DX
                            # unreadable, implausible or doubtful and is returned as None
 DXMAX_SUSPECT_CELLS = 3    # table cells doubted when the DX max does not fit the table
 P_TRACK_MISMATCH = 0.5     # main-screen track number != sub-monitor "TRACK n/m"
+P_COLOUR = 0.8             # difficulty colour / chart badge close to the decision boundary
+# chart badge: blue fraction measured 0.024 on DX and 0.247 on STD intros (threshold 0.12);
+# fractions in the middle third between them are doubtful
+CHART_BLUE_THRESHOLD = 0.12
+CHART_BLUE_DOUBT = (0.06, 0.18)
 # A value containing a glyph below this confidence (glyphs.glyph_confidence) is doubtful:
 # a required value raises ReadError, an optional one becomes None (with P_IMPLAUSIBLE).
 GLYPH_FLOOR = 0.8
@@ -659,11 +667,18 @@ def read_result(main_frame: np.ndarray, layout: Layout) -> ResultInfo:
 
 # ---------------------------------------------------------------- intro screen
 
-def chart_type(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET) -> ChartType:
-    """STD charts show a blue 'スタンダード' badge; DX charts a white 'でらっくす' one."""
+def chart_type_detail(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET
+                      ) -> tuple[ChartType, float]:
+    """STD charts show a blue 'スタンダード' badge; DX charts a white 'でらっくす' one.
+    -> (chart type, blue fraction of the badge region)."""
     hsv = _hsv(crop(frame, region(layout, "main.intro_chart_badge", off)))
     blue = cv2.inRange(hsv, (95, 150, 150), (115, 255, 255))
-    return ChartType.STD if np.count_nonzero(blue) > 0.12 * blue.size else ChartType.DX
+    frac = np.count_nonzero(blue) / blue.size
+    return (ChartType.STD if frac > CHART_BLUE_THRESHOLD else ChartType.DX), float(frac)
+
+
+def chart_type(frame: np.ndarray, layout: Layout, off: Offset = NO_OFFSET) -> ChartType:
+    return chart_type_detail(frame, layout, off)[0]
 
 
 def read_intro_scored(frame: np.ndarray, layout: Layout,
@@ -697,13 +712,22 @@ def read_intro_detail(frame: np.ndarray, layout: Layout,
 
     rect = region(layout, "main.intro_card_border", off)
     px = crop(frame, rect).reshape(-1, 3)
-    difficulty = classify_difficulty(tuple(int(v) for v in np.median(px, axis=0)))
+    difficulty, margin = classify_difficulty_detail(tuple(int(v) for v in np.median(px, axis=0)))
+    if margin < DIFFICULTY_MIN_MARGIN:
+        ctx.penalize(P_COLOUR, f"difficulty colour margin {margin:.0f}", ["difficulty"])
+    ctype, blue = chart_type_detail(frame, layout, off)
+    if CHART_BLUE_DOUBT[0] <= blue <= CHART_BLUE_DOUBT[1]:
+        ctx.penalize(P_COLOUR, f"chart badge blue {blue:.2f}", ["chart_type"])
 
+    # the intro_level font has only seen 1-4 and "+" (no 10, 10+, 15, levels below 10): an
+    # unreadable level is a doubtful None, not a lost intro (track, chart, record, jacket)
     lv = ctx.field(frame, layout, "intro_level", DIGITS + "+", off, "level")
     m, sc, extra = match_glyphs(lv, r"^\d{1,2}\+?$")
-    if not m or not ctx.accept(sc, extra, "level"):
-        raise ReadError(f"level unreadable or doubtful: {''.join(c for c, _, _ in lv)!r}")
-    level = m.group()
+    level = None
+    if m and ctx.accept(sc, extra, "level"):
+        level = m.group()
+    else:
+        ctx.optional_missing("level")
 
     # previous record: "0.0000%" or an empty plate = never played -> None (no penalty);
     # ink that does not read as a plausible record -> None with a penalty
@@ -727,10 +751,26 @@ def read_intro_detail(frame: np.ndarray, layout: Layout,
             ctx.optional_missing("prev_dx_score")
 
     info = IntroInfo(track=track, track_total=track_total, difficulty=difficulty, level=level,
-                     chart_type=chart_type(frame, layout, off), prev_achievement=prev_ach,
+                     chart_type=ctype, prev_achievement=prev_ach,
                      prev_rank=prev_rank, prev_dx_score=prev_dx,
                      jacket=crop(frame, region(layout, "main.intro_jacket", off)).copy())
     return info, ctx.confidence, ctx.doubtful
+
+
+def read_sub_track(frame: np.ndarray, layout: Layout,
+                   glyph_root: Path = GLYPH_ROOT) -> tuple[int, int] | None:
+    """Sub-monitor "TRACK n/m" -> (n, m), shown during intro, play and result.  Used on play
+    frames so that songs whose intro was not recorded still carry a track number (and a
+    track change splits songs).  None unless both digits match at >= CONFIDENCE_OK and
+    1 <= n <= m (a wrong track would split a song or a game, so only sure reads count)."""
+    ctx = _Ctx(glyph_root)
+    sub = ctx.field(frame, layout, "sub_track", DIGITS + "/", what="track")
+    if len(sub) < 2 or not (sub[0][0].isdigit() and sub[-1][0].isdigit()):
+        return None
+    if min(sub[0][1], sub[-1][1]) < CONFIDENCE_OK:
+        return None
+    n, m = int(sub[0][0]), int(sub[-1][0])
+    return (n, m) if 1 <= n <= m else None
 
 
 def read_intro(frame: np.ndarray, layout: Layout) -> IntroInfo:
