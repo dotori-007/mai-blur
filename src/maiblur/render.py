@@ -230,8 +230,10 @@ def has_audio(ffmpeg: Path, path: Path) -> bool:
 
 def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout,
                 out: Path, encoder: str,
-                audio: callable = None) -> list[str]:
-    """audio(path) -> whether the recording has sound (default: ask ffmpeg)."""
+                audio: callable = None, segment: bool = False) -> list[str]:
+    """audio(path) -> whether the recording has sound (default: ask ffmpeg).
+    segment: a piece for concat_args - lossless PCM sound in .mkv, so joining the pieces
+    adds no AAC priming gaps or clicks; the sound is encoded once, when joined."""
     audio = audio or (lambda p: has_audio(ffmpeg, p))
     args = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y"]
     graph: list[str] = []
@@ -290,11 +292,37 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
                       f"[{bi}:v][c{k}p]overlay=0:0,{norm}[v{k}]",
                       f"[{ai}:a]{AUDIO_FMT}[a{k}]"]
         labels.append(f"[v{k}][a{k}]")
-    graph.append(f"{''.join(labels)}concat=n={len(plan.clips)}:v=1:a=1[vout][aout]")
+    if segment:
+        # exactly n frames of picture and n frames' worth of sound: joined pieces then line
+        # up frame for frame, with no drift between picture and sound across the joins
+        n = max(1, round(plan_len(plan) * FPS))
+        samples = n * 48000 // FPS
+        graph += [f"{''.join(labels)}concat=n={len(plan.clips)}:v=1:a=1[vcat][acat]",
+                  f"[vcat]tpad=stop_mode=clone:stop_duration=1,trim=end_frame={n},"
+                  f"setpts=PTS-STARTPTS[vout]",
+                  f"[acat]apad=whole_len={samples},atrim=end_sample={samples},"
+                  f"asetpts=PTS-STARTPTS[aout]"]
+    else:
+        graph.append(f"{''.join(labels)}concat=n={len(plan.clips)}:v=1:a=1[vout][aout]")
     args += ["-filter_complex", ";".join(graph), "-map", "[vout]", "-map", "[aout]",
              "-c:v", encoder, *QUALITY.get(encoder, []), "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
+             *(["-c:a", "pcm_s16le"] if segment else AAC_OUT), str(out)]
     return args
+
+
+AAC_OUT = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+
+
+def concat_args(ffmpeg: Path, pieces: list[Path], listing: Path, out: Path) -> list[str]:
+    """Join pieces made with ffmpeg_args(segment=True) without re-encoding the video.  Like
+    the concat filter, a piece whose sound ends a little before its picture gets silence
+    (aresample async), so sound and picture stay in step across the joins."""
+    def q(p: Path) -> str:
+        return "file '" + str(Path(p).resolve()).replace("'", "'\\''") + "'"
+    listing.write_text("".join(q(p) + "\n" for p in pieces), encoding="utf-8")
+    return [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(listing), "-map", "0:v", "-map", "0:a",
+            "-c:v", "copy", "-af", "aresample=async=1:first_pts=0", *AAC_OUT, str(out)]
 
 
 def _ease_out(p: str) -> str:            # 1 -> 0, fast then slow

@@ -55,6 +55,12 @@ def editor_frames(a: Analysis, n: int = 8) -> list[np.ndarray]:
         src.close()
 
 
+def _unique_len(plans: list[render.OutputPlan]) -> float:
+    """Seconds to encode when every distinct clip of these plans is encoded once."""
+    seen = {repr(c): render.clip_len(c) for p in plans for c in p.clips}
+    return sum(seen.values())
+
+
 def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: str,
            ffmpeg: Path, progress: Progress | None = None,
            fraction: Callable[[float], None] | None = None) -> list[Path]:
@@ -71,9 +77,14 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
     song_s = [[render.plan_len(render.plan_song(r, a.inputs, card)) for r in g] for g in a.games]
     game_s = [render.plan_len(render.plan_game(g, a.inputs, [card] * len(g), card, [""] * len(g)))
               for g in a.games]
-    total_s = sum((sum(s) if mode in ("song", "both") else 0)
-                  + (gs if mode in ("game", "both") else 0)
-                  for s, gs in zip(song_s, game_s)) or 1.0
+    if mode == "both":   # each shared piece is encoded once (see `pieces` below)
+        total_s = sum(_unique_len([render.plan_song(r, a.inputs, card) for r in g]
+                                  + [render.plan_game(g, a.inputs, [card] * len(g), card,
+                                                      [""] * len(g))])
+                      for g in a.games) or 1.0
+    else:
+        total_s = sum((sum(s) if mode == "song" else gs)
+                      for s, gs in zip(song_s, game_s)) or 1.0
     done_s = [0.0]
 
     def encode(args: list[str], length: float) -> None:
@@ -81,6 +92,25 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
         render.run_ffmpeg(args, lambda t: frac(w_cards
                                                + w_enc * min(base + t, base + length) / total_s))
         done_s[0] = base + length
+
+    pieces: dict[str, Path] = {}
+
+    def make(plan: render.OutputPlan, out: Path, length: float, tmpd: Path) -> None:
+        if mode != "both":
+            encode(render.ffmpeg_args(ffmpeg, plan, blur, layout, out, encoder), length)
+            return
+        # song and game videos share the play footage: encode every clip once, as a piece,
+        # then join the pieces of each video without re-encoding the picture
+        parts = []
+        for c in plan.clips:
+            key = repr(c)
+            if key not in pieces:
+                seg = tmpd / f"piece{len(pieces)}.mkv"
+                encode(render.ffmpeg_args(ffmpeg, render.OutputPlan([c]), blur, layout, seg,
+                                          encoder, segment=True), render.clip_len(c))
+                pieces[key] = seg
+            parts.append(pieces[key])
+        render.run_ffmpeg(render.concat_args(ffmpeg, parts, tmpd / "pieces.txt", out))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     encoder = render.pick_encoder(ffmpeg)
@@ -109,8 +139,7 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                     out = out_dir / f"{name}.mp4"
                     say(f"곡 영상 {out.name}")
                     plan = render.plan_song(rec, a.inputs, card_pngs[si])
-                    encode(render.ffmpeg_args(ffmpeg, plan, blur, layout, out, encoder),
-                           song_s[gi - 1][si])
+                    make(plan, out, song_s[gi - 1][si], tmpd)
                     written.append(out)
             if mode in ("game", "both"):
                 when = stamp.strftime("%Y년 %m월 %d일 %H:%M")
@@ -121,8 +150,7 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                                         [song_label(r) for r in game])
                 out = out_dir / f"{base}_G{gi}_game.mp4"
                 say(f"게임 영상 {out.name}")
-                encode(render.ffmpeg_args(ffmpeg, plan, blur, layout, out, encoder),
-                       game_s[gi - 1])
+                make(plan, out, game_s[gi - 1], tmpd)
                 chap = out.with_name(out.stem + "_chapters.txt")
                 chap.write_text(render.chapters_text(plan.chapters), encoding="utf-8")
                 written += [out, chap]

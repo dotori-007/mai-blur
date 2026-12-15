@@ -322,7 +322,7 @@ def analyze(paths: list[Path], layout: Layout, songdb: SongDB | None,
             progress: Progress | None = None, fps: float = 2.0) -> Analysis:
     files = discover_inputs(paths)
     total = sum(f.duration_s for f in files)
-    cb = (lambda t: progress("classify", _covered(files, t), total)) if progress else None
+    cb = (lambda s: progress("classify", s, total)) if progress else None
     samples = classify_all(files, ScreenClassifier(layout), fps, cb)
     if progress:
         progress("classify", total, total)
@@ -377,11 +377,6 @@ def analyze(paths: list[Path], layout: Layout, songdb: SongDB | None,
     finally:
         src.close()
     return Analysis(files, games, skipped, layout.name)
-
-
-def _covered(files: list[InputFile], t: float) -> float:
-    """Seconds of recording before global time t (inputs may be far apart in time)."""
-    return sum(min(max(t - f.offset_s, 0.0), f.duration_s) for f in files)
 
 
 # ---------------------------------------------------------------- table
