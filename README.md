@@ -55,20 +55,17 @@ JSON의 `"doubtful"`에 남깁니다.
 ## 영상 만들기 (render)
 
 ```
-mai-blur render analysis.json [--mode song|game|both] [--preset 이름] [--edit-blur] [--out 폴더] [--force]
+mai-blur render analysis.json [--mode song|game|both] [--preset 이름] [--out 폴더] [--force]
 ```
 
 FFmpeg가 필요합니다(`winget install Gyan.FFmpeg`). 결과 카드는 Windows에 들어 있는 Edge로
 그립니다.
 
-- 처음 실행하면 카메라 화면에서 얼굴이 자주 나오는 곳을 찾아 블러 영역을 제안하고, 영역 창을
-  엽니다. 드래그로 추가·이동·크기 조절, Delete 삭제, ←/→ 다른 장면, `f` 얼굴 자동 블러 켜기/끄기,
-  Enter 저장, Esc 취소. 저장한 영역은 `%LOCALAPPDATA%\maiblur\presets\기본.json`에 남아 다음부터
-  그대로 쓰입니다. 다시 고치려면 `--edit-blur`.
-- 고정 영역이 주된 보호입니다. 얼굴 자동 인식(YuNet)은 옆얼굴·안경을 잘 놓쳐 보조로만 씁니다.
-  영역 밖에서 얼굴이 잡힌 구간만 추가로 블러합니다.
-- `--mode song`: 곡마다 한 파일(인트로~결과 화면 + 결과 카드 4초).
-  `--mode game`: 게임(크레딧)마다 한 파일 + 마지막에 오늘의 기록 5초 + YouTube 챕터
+- 블러 영역은 `mai-blur gui`의 3단계(블러)에서 사각형·원형·직접 그리기로 정합니다. 저장한
+  영역은 `%LOCALAPPDATA%\maiblur\presets\기본.json`에 남아 `render`도 그대로 씁니다.
+  얼굴 자동 인식은 이 카메라 각도에서 손·화면을 얼굴로 잡아 쓰지 않습니다.
+- `--mode song`: 곡마다 한 파일(인트로~결과 화면 + 결과 카드 5초).
+  `--mode game`: 게임(크레딧)마다 한 파일 + 마지막에 오늘의 기록 5초 + 챕터
   `..._chapters.txt`. 기본은 둘 다.
 - 확실하지 않은 값이 남아 있으면 내보내지 않습니다. `analyze`로 확인하거나 `--force`.
 - 인코더는 NVENC/QSV/AMF 중 되는 것을, 없으면 libx264를 씁니다.

@@ -280,7 +280,7 @@ class Session:
         regs = [r.clamped() for r in raw if r.w > 0.01 and r.h > 0.01]     # stray clicks
         if not regs:
             return {"ok": False, "error": "블러 영역을 하나 이상 그려 주세요."}
-        path = blur.save_preset(DEFAULT_PRESET, blur.BlurConfig(regs, faces=False))
+        path = blur.save_preset(DEFAULT_PRESET, blur.BlurConfig(regs))
         return {"ok": True, "path": str(path), "count": len(regs)}
 
     # ------------------------------------------------------------------ export
@@ -312,7 +312,7 @@ class Session:
                     raise RuntimeError(CANCELLED)
                 job.frac = min(0.99, max(job.frac or 0.0, f))
             job.frac = 0.0
-            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, None, say,
+            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, say,
                                   frac)
             if job.cancelled:
                 raise RuntimeError(CANCELLED)

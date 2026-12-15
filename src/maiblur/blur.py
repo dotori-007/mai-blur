@@ -2,7 +2,7 @@
 presets ("나", "친구A"), plus the pixel geometry the renderer and the editor share.
 
 Regions are relative (0-1) to the camera panel of the layout, so a preset survives a
-different recording resolution.  Face detections (faces.py) add moving boxes on top.
+different recording resolution.
 """
 from __future__ import annotations
 
@@ -60,7 +60,6 @@ class BlurRegion:
 @dataclass
 class BlurConfig:
     regions: list[BlurRegion] = field(default_factory=list)
-    faces: bool = True   # also blur faces detected outside the regions
 
 
 def data_dir() -> Path:
@@ -96,7 +95,7 @@ def load_preset(name: str, root: Path | None = None) -> BlurConfig:
         d = json.loads(path.read_text(encoding="utf-8"))
         regions = [BlurRegion(*(float(r[k]) for k in "xywh"), r.get("shape", "rect"),
                               r.get("points")).clamped() for r in d["regions"]]
-        return BlurConfig(regions, bool(d.get("faces", True)))
+        return BlurConfig(regions)          # an old "faces" key is ignored
     except (ValueError, KeyError, TypeError) as e:
         raise ValueError(f"블러 프리셋 '{name}' 파일이 잘못되었습니다: {e}") from None
 

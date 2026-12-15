@@ -15,8 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .blur import BlurConfig, BlurRegion, region_mask, region_px
-from .faces import FaceTrack
+from .blur import BlurConfig, region_mask
 from .inputs import InputFile
 from .layout import Layout
 from .records import SongRecord
@@ -204,58 +203,6 @@ def pick_encoder(ffmpeg: Path) -> str:
     return "libx264"
 
 
-def _blur_chain(src: str, boxes: list[tuple[tuple[int, int, int, int], str | None]],
-                tag: str) -> tuple[list[str], str]:
-    """Filters blurring pixel boxes of stream `src`; each box (x,y,w,h) with an optional
-    enable expression.  -> (filter lines, output label).
-
-    The frame is blurred ONCE and each box is a crop of that copy laid over the original
-    (a split per box nests frame queues and FFmpeg stalls beyond ~15 boxes)."""
-    if not boxes:
-        return [], src
-    W, H = SIZE
-    n = len(boxes)
-    lines = [f"[{src}]split[{tag}base][{tag}bi]",
-             f"[{tag}bi]scale={W // 48}:{H // 48},scale={W}:{H},gblur=sigma=10"
-             + (f",split={n}" if n > 1 else "") + "".join(f"[{tag}bl{k}]" for k in range(n))]
-    cur = f"{tag}base"
-    for k, ((x, y, w, h), enable) in enumerate(boxes):
-        out = f"{tag}o{k}"
-        lines.append(f"[{tag}bl{k}]crop={w}:{h}:{x}:{y}[{tag}p{k}]")
-        en = f":enable='{enable}'" if enable else ""
-        lines.append(f"[{cur}][{tag}p{k}]overlay={x}:{y}{en}[{out}]")
-        cur = out
-    return lines, cur
-
-
-def face_boxes(tracks: list[FaceTrack], clip: VideoClip, layout: Layout
-               ) -> list[tuple[tuple[int, int, int, int], str]]:
-    """Face intervals overlapping the clip -> pixel boxes enabled in clip-local time.
-    Overlapping boxes are merged into their union (enabled when any of them is), so a face
-    that keeps coming back to the same place costs one overlay, not one per interval."""
-    groups: list[tuple[list[int], list[str]]] = []          # [x0,y0,x1,y1], intervals
-    for tr in tracks:
-        a = max(tr.t0, clip.t_global) - clip.t_global
-        b = min(tr.t1, clip.t_global + clip.end - clip.start) - clip.t_global
-        if b > 0 and a < clip.end - clip.start:
-            x, y, w, h = region_px(BlurRegion(*tr.box), layout, *SIZE)
-            box, ivs = [x, y, x + w, y + h], [f"between(t,{a:.3f},{b:.3f})"]
-            merged = True
-            while merged:
-                merged = False
-                for g in groups:
-                    gb = g[0]
-                    if box[0] < gb[2] and gb[0] < box[2] and box[1] < gb[3] and gb[1] < box[3]:
-                        box = [min(box[0], gb[0]), min(box[1], gb[1]),
-                               max(box[2], gb[2]), max(box[3], gb[3])]
-                        ivs = g[1] + ivs
-                        groups.remove(g)
-                        merged = True
-                        break
-            groups.append((box, ivs))
-    return [((b[0], b[1], b[2] - b[0], b[3] - b[1]), "+".join(ivs)) for b, ivs in groups]
-
-
 def mask_file(blur: BlurConfig, layout: Layout) -> Path:
     """The fixed regions as a frame-size PNG mask (cached by content in the temp dir)."""
     import hashlib
@@ -282,7 +229,7 @@ def has_audio(ffmpeg: Path, path: Path) -> bool:
 
 
 def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout,
-                tracks: list[FaceTrack], out: Path, encoder: str,
+                out: Path, encoder: str,
                 audio: callable = None) -> list[str]:
     """audio(path) -> whether the recording has sound (default: ask ffmpeg)."""
     audio = audio or (lambda p: has_audio(ffmpeg, p))
@@ -325,9 +272,7 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
             vi = add("-ss", f"{c.start:.3f}", "-to", f"{c.end:.3f}", "-i", str(c.path))
             graph.append(f"[{vi}:v]{norm}[c{k}v0]")
             cur = masked(f"c{k}v0", c.end - c.start, f"c{k}")
-            lines, vout = _blur_chain(cur, face_boxes(tracks, c, layout), f"c{k}")
-            graph += lines
-            graph.append(f"[{vout}]format=yuv420p[v{k}]")
+            graph.append(f"[{cur}]format=yuv420p[v{k}]")
             sound(f"a{k}", vi, c)
         elif isinstance(c, CardClip):
             graph += _card_graph(c, k, add, sound, masked, norm)
