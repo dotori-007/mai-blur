@@ -66,6 +66,7 @@ class Api:
     def blur_save(self, regions): return self._s.blur_save(regions)
     def export_info(self): return self._s.export_info()
     def start_export(self, mode, out_dir): return self._s.start_export(mode, out_dir)
+    def cancel_export(self): return self._s.cancel_export()
     def open_path(self, path): return self._s.open_path(path)
 
 

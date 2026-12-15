@@ -34,11 +34,13 @@ class Job:
     running: bool = False
     error: str | None = None
     result: object = None
+    cancelled: bool = False
     started: float = field(default_factory=time.monotonic)
 
     def view(self) -> dict:
         return {"kind": self.kind, "text": self.text, "frac": self.frac,
                 "running": self.running, "error": self.error, "result": self.result,
+                "cancelled": self.cancelled,
                 "elapsed": round(time.monotonic() - self.started)}
 
 
@@ -49,6 +51,9 @@ def _fmt(s: float) -> str:
 def _jpeg_uri(img, quality: int = 85) -> str:
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
+
+
+CANCELLED = "영상 만들기를 멈췄습니다. 다 만든 영상은 저장 폴더에 남아 있습니다."
 
 
 class Session:
@@ -65,6 +70,17 @@ class Session:
     def job(self) -> dict:
         return self.job_.view()
 
+    def cancel_export(self) -> dict:
+        """Stop the running export: FFmpeg is stopped now (its half-made file deleted), and
+        the next step sees the flag."""
+        job = self.job_
+        if not job.running or job.kind != "export":
+            return {"ok": False, "error": "진행 중인 영상 만들기가 없습니다."}
+        job.cancelled = True
+        job.text = "멈추는 중…"
+        render.cancel_all()
+        return {"ok": True}
+
     def _run(self, kind: str, fn) -> dict:
         with self._lock:
             if self.job_.running:
@@ -76,7 +92,7 @@ class Session:
             try:
                 job.result = fn(job)
             except Exception as e:                       # shown on the page, never lost
-                job.error = f"{e}" or type(e).__name__
+                job.error = CANCELLED if job.cancelled else (f"{e}" or type(e).__name__)
                 traceback.print_exc()
             finally:
                 job.running = False
@@ -287,13 +303,19 @@ class Session:
             return {"ok": False, "error": "블러 영역이 없어 얼굴이 그대로 나옵니다."}
         def fn(job: Job):
             def say(s: str):
+                if job.cancelled:
+                    raise RuntimeError(CANCELLED)
                 job.text = s
 
             def frac(f: float):
+                if job.cancelled:
+                    raise RuntimeError(CANCELLED)
                 job.frac = min(0.99, max(job.frac or 0.0, f))
             job.frac = 0.0
             files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, None, say,
                                   frac)
+            if job.cancelled:
+                raise RuntimeError(CANCELLED)
             job.frac, job.text = 1.0, "완료"
             return [{"name": f.name, "path": str(f), "size": f.stat().st_size} for f in files]
         return self._run("export", fn)

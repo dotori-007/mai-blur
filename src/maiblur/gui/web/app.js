@@ -117,6 +117,7 @@ $("#open-prev").onclick = async () => {
 };
 
 // ------------------------------------------------------------------ 2. review
+const JROWS = ["tap", "hold", "slide", "touch", "break"], JCOLS = ["critical", "perfect", "great", "good", "miss"];
 async function toReviewOrBlur() {     // nothing to check: straight on to the blur regions
   const s = await api().summary();
   if (s.ok !== false && s.doubtful === 0) {
@@ -216,20 +217,41 @@ $("#songs").addEventListener("click", async (ev) => {
     const r = recs.flatMap((g) => g.songs).find((x) => x.gi === +row.dataset.gi && x.si === +row.dataset.si);
     const ed = document.createElement("div");
     ed.className = "editor-row field";
-    ed.innerHTML = `<select>${r.fields.map((f) => `<option value="${esc(f.name)}">${esc(f.label)}</option>`).join("")}</select>
-      <input placeholder="새 값"><button class="btn primary">바꾸기</button><em class="msg" style="color:var(--warn);font-size:12px"></em>`;
+    const plain = r.fields.filter((f) => !f.name.startsWith("judgements."));
+    const opts = plain.map((f) => `<option value="${esc(f.name)}">${esc(f.label)}</option>`);
+    if (plain.length < r.fields.length) opts.push('<option value="judgements">판정표 (전체)</option>');
+    ed.innerHTML = `<select>${opts.join("")}</select>
+      <input placeholder="새 값"><button class="btn primary">바꾸기</button><em class="msg" style="color:var(--warn);font-size:12px"></em>
+      <table class="jgrid" hidden><thead><tr><th></th>${JCOLS.map((c) => `<th>${c[0].toUpperCase() + c.slice(1)}</th>`).join("")}</tr></thead>
+      <tbody>${JROWS.map((rw) => `<tr><th>${rw[0].toUpperCase() + rw.slice(1)}</th>${JCOLS.map((c) =>
+        `<td><input inputmode="numeric" data-name="judgements.${rw}.${c}"></td>`).join("")}</tr>`).join("")}</tbody></table>`;
     row.insertBefore(ed, row.querySelector(".srcview"));
-    const sel = ed.querySelector("select"), inp = ed.querySelector("input");
-    const fill = async () => { inp.value = await api().get_value(r.gi, r.si, sel.value); };
-    sel.onchange = () => { fill(); toggleSource(row, true, [sel.value]); };
-    fill();
-    toggleSource(row, true, [sel.value]);
+    const sel = ed.querySelector("select"), inp = ed.querySelector("input"), grid = ed.querySelector(".jgrid");
+    const cells = [...grid.querySelectorAll("input")];
+    const isGrid = () => sel.value === "judgements";
+    const fill = async () => {
+      grid.hidden = !isGrid(); inp.hidden = isGrid();
+      if (!isGrid()) return (inp.value = await api().get_value(r.gi, r.si, sel.value));
+      const vals = await Promise.all(cells.map((c) => api().get_value(r.gi, r.si, c.dataset.name)));
+      cells.forEach((c, i) => { c.value = vals[i]; c.dataset.was = vals[i]; });
+    };
+    const show = () => toggleSource(row, true, [isGrid() ? "judgements.tap.perfect" : sel.value]);
+    sel.onchange = () => { fill(); show(); };
+    fill(); show();
     ed.querySelector("button").onclick = async () => {
-      const res = await api().set_value(r.gi, r.si, sel.value, inp.value);
-      if (!res.ok) return (ed.querySelector(".msg").textContent = res.error);
+      const msg = ed.querySelector(".msg");
+      msg.textContent = "";
+      const todo = isGrid() ? cells.filter((c) => c.value.trim() !== c.dataset.was).map((c) => [c.dataset.name, c.value])
+                            : [[sel.value, inp.value]];
+      if (!todo.length) return toast("바뀐 값이 없습니다");
+      let res;
+      for (const [name, raw] of todo) {
+        res = await api().set_value(r.gi, r.si, name, raw);
+        if (!res.ok) return (msg.textContent = res.error);
+      }
       replaceRow(row, res.record);
       setSummary(res.summary);
-      toast("바꿨습니다");
+      toast(isGrid() ? `판정 ${todo.length}칸을 바꿨습니다` : "바꿨습니다");
     };
   }
 });
@@ -481,6 +503,13 @@ $("#pick-out").onclick = async () => {
   const d = await api().pick_folder();
   if (d) { S.outDir = d; $("#out-dir").textContent = d; }
 };
+$("#cancel-export").onclick = async () => {
+  if (!confirm("영상 만들기를 멈출까요?\n지금 만들던 영상은 지워집니다.")) return;
+  const r = await api().cancel_export();
+  if (!r.ok) return toast(r.error);
+  $("#cancel-export").hidden = true;
+  $("#ex-state").textContent = "멈추는 중";
+};
 $("#open-out").onclick = async () => {
   const r = await api().open_path(S.outDir);
   if (!r.ok) toast("아직 만든 영상이 없습니다");
@@ -489,12 +518,14 @@ $("#start-export").onclick = async () => {
   const r = await api().start_export(S.mode, S.outDir);
   if (!r.ok) return toast(r.error, 5000);
   $("#start-export").disabled = true;
+  $("#cancel-export").hidden = false;
   $("#ex-state").textContent = "만드는 중";
   $("#ex-err").textContent = "";
   poll("export", (j) => showProgress("ex", j), (j) => {
     $("#start-export").disabled = false;
+    $("#cancel-export").hidden = true;
     if (j.error) {
-      $("#ex-state").textContent = "실패";
+      $("#ex-state").textContent = j.cancelled ? "멈춤" : "실패";
       $("#ex-err").textContent = j.error;
       return;
     }

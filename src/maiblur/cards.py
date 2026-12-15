@@ -103,11 +103,13 @@ SUMMARY_CSS = """
 .A.many .row{padding:1cqw 0}
 .A .art{width:7.5cqw;flex:none}
 .A.many .art{width:6cqw}
-.A .nm{flex:1;min-width:0}
+.A .nm{flex:1 1 0;min-width:0}
 .A .nm .t{font-weight:800;font-size:2.3cqw;white-space:nowrap;overflow:hidden;
           text-overflow:ellipsis}
 .A .nm .d{font-weight:700;font-size:1.4cqw;margin-top:.4cqw}
-.A .pc{font-size:3.2cqw;width:21cqw;text-align:right;white-space:nowrap}
+/* the percentage sits mid-row; a fixed right-aligned box keeps the decimals lined up */
+.A .pc{font-size:3.2cqw;flex:1 1 0;display:flex;justify-content:center;white-space:nowrap}
+.A .pc span{min-width:16.5cqw;text-align:right}
 .A .rr{width:13cqw;text-align:right;position:relative}
 .A .rr .r{font-size:2.2cqw}
 .A .rr .x{position:absolute;right:0;top:100%;font-size:1.4cqw;margin-top:.5cqw;white-space:nowrap}
@@ -230,7 +232,7 @@ def summary_html(recs: list[SongRecord], when: str, bg_uri: str | None,
         rows.append(f"""<div class="row">{img}
   <div class="nm"><div class="t">{_e(rec.title or "곡명 미상")}</div>
     <div class="d" style="color:{colour}">{_e(chart)}</div></div>
-  <div class="pc D">{r.achievement:.4f}%</div>
+  <div class="pc D"><span>{r.achievement:.4f}%</span></div>
   <div class="rr"><div class="r D rk">{_e(r.rank)}</div><div class="x fc">{combo}</div></div>
   <div class="dl D {state}">{_e(dtext)}</div></div>""")
     bg = f'<img class="bg" src="{bg_uri}">' if bg_uri and not transparent else ""
