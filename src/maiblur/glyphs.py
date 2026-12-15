@@ -28,7 +28,7 @@ CANVAS_W = 40
 SHIFT = 2            # matching tolerates +-SHIFT canvas pixels of misalignment
 TALL = 0.55          # glyphs at least TALL * max height define the line top/bottom
 
-_NAMES = {".": "dot", "%": "pct", "/": "slash", "+": "plus", "-": "minus"}
+_NAMES = {".": "dot", "%": "pct", "/": "slash", "+": "plus", "-": "minus", "?": "qmark"}
 SMALL_CHARS = ".+-"  # glyphs much shorter than the digits of their line
 SMALL_REL_H = 0.5    # a glyph below this relative height can only be a SMALL_CHARS glyph
 _CHARS = {v: k for k, v in _NAMES.items()}

@@ -115,7 +115,7 @@ DIFFICULTY_REFS_RGB: dict[Difficulty, list[tuple[int, int, int]]] = {
     Difficulty.EXPERT: [(250, 70, 80), (255, 96, 120)],
     Difficulty.MASTER: [(180, 110, 230), (161, 82, 228)],
     Difficulty.REMASTER: [(235, 225, 250), (228, 210, 235)],
-    Difficulty.UTAGE: [(255, 60, 190)],
+    Difficulty.UTAGE: [(255, 60, 190), (254, 126, 253)],
 }
 
 

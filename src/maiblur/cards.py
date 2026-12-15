@@ -24,7 +24,7 @@ COMBO_TEXT = {"FC": "FULL COMBO", "FC+": "FULL COMBO+", "AP": "ALL PERFECT",
 DIFF_COLOUR = {Difficulty.BASIC: "#7FE08A", Difficulty.ADVANCED: "#FFD06B",
                Difficulty.EXPERT: "#FF8A9A", Difficulty.MASTER: "#C99BFF",
                Difficulty.REMASTER: "#EBD9FF", Difficulty.UTAGE: "#FF8AE0"}
-DIFF_NAME = {Difficulty.REMASTER: "Re:MASTER"}
+DIFF_NAME = {Difficulty.REMASTER: "Re:MASTER", Difficulty.UTAGE: "U·TA·GE"}
 ROWS = ("tap", "hold", "slide", "touch", "break")
 COLS = ("critical", "perfect", "great", "good", "miss")
 MISSED = ("great", "good", "miss")
@@ -125,7 +125,9 @@ def chart_text(rec: SongRecord) -> tuple[str, str]:
     if c is None or c.difficulty is None:
         return "", "#b9b2cc"
     name = DIFF_NAME.get(c.difficulty, c.difficulty.value)
-    parts = [c.chart_type.value if c.chart_type is not None else "", name, c.level or ""]
+    utage = c.difficulty is Difficulty.UTAGE        # no STD/DX distinction
+    parts = [c.chart_type.value if c.chart_type is not None and not utage else "", name,
+             c.level or ""]
     return " ".join(p for p in parts if p), DIFF_COLOUR.get(c.difficulty, "#fff")
 
 

@@ -759,9 +759,12 @@ def read_intro_detail(frame: np.ndarray, layout: Layout,
     # doubtful None, not a lost intro (track, chart, record, jacket).  Re:MASTER cards show
     # purple digits on white; only then is the purple rule used (MASTER cards are purple
     # themselves, so a fallback would read card pixels as digits)
+    # UTAGE levels end in "?" ("14?", the song DB's form) and never in "+"; the "?" is
+    # only allowed there, so it cannot be confused with a "+" on other cards
     name = "intro_level_remaster" if difficulty == Difficulty.REMASTER else "intro_level"
-    lv = ctx.field(frame, layout, name, DIGITS + "+", off, "level")
-    m, sc, extra = match_glyphs(lv, r"^\d{1,2}\+?$")
+    utage = difficulty == Difficulty.UTAGE
+    lv = ctx.field(frame, layout, name, DIGITS + ("?" if utage else "+"), off, "level")
+    m, sc, extra = match_glyphs(lv, r"^\d{1,2}\?$" if utage else r"^\d{1,2}\+?$")
     level = None
     if m and ctx.accept(sc, extra, "level"):
         level = m.group()
