@@ -7,10 +7,14 @@ name = "maiblur"
 version = "0.1.0"
 description = "Analyze maimai DX play recordings"
 requires-python = ">=3.10"
-dependencies = ["opencv-python-headless", "numpy", "requests"]
+# lower bounds: the versions the tests ran on (opencv 5.1.0, numpy 2.2, requests 2.34)
+dependencies = ["opencv-python-headless>=5.1,<6", "numpy>=2,<3", "requests>=2.31,<3"]
+
+[project.scripts]
+mai-blur = "maiblur.cli:entry"
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

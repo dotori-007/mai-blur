@@ -3,3 +3,12 @@
 __pycache__/
 *.egg-info/
 .pytest_cache/
+# analysis output (default --out writes into the cwd; covers are downloaded album art)
+analysis*.json
+analysis_assets/
+# original recordings: never committed
+*.mp4
+*.mkv
+*.mov
+build/
+dist/
