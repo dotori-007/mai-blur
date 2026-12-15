@@ -108,9 +108,9 @@ SUMMARY_CSS = """
           text-overflow:ellipsis}
 .A .nm .d{font-weight:700;font-size:1.4cqw;margin-top:.4cqw}
 .A .pc{font-size:3.2cqw;width:21cqw;text-align:right;white-space:nowrap}
-.A .rr{width:13cqw;text-align:right}
+.A .rr{width:13cqw;text-align:right;position:relative}
 .A .rr .r{font-size:2.2cqw}
-.A .rr .x{font-size:1.4cqw;margin-top:.5cqw}
+.A .rr .x{position:absolute;right:0;top:100%;font-size:1.4cqw;margin-top:.5cqw;white-space:nowrap}
 .A .dl{width:13cqw;text-align:right;font-size:1.8cqw;white-space:nowrap}
 """
 
@@ -151,7 +151,13 @@ def _num(v) -> str:
     return "" if v in (None, 0) else str(v)
 
 
-def card_html(rec: SongRecord, bg_uri: str | None, art_uri: str | None) -> str:
+CLEAR_CSS = "html,body{background:transparent}"
+
+
+def card_html(rec: SongRecord, bg_uri: str | None, art_uri: str | None,
+              transparent: bool = False) -> str:
+    """transparent: no backdrop or dimming - the card goes over the playing video, which
+    the renderer blurs and dims itself."""
     r = rec.result
     title = rec.title or "곡명 미상"
     chart, colour = chart_text(rec)
@@ -187,9 +193,11 @@ def card_html(rec: SongRecord, bg_uri: str | None, art_uri: str | None) -> str:
         rows.append(f"<tr><td>{row.capitalize()}</td>{cells}</tr>")
     head = "".join(f"<th>{c.capitalize()}</th>" for c in COLS)
     art = (f'<img class="art" src="{art_uri}">' if art_uri else '<div class="art"></div>')
-    bg = f'<img class="bg" src="{bg_uri}">' if bg_uri else ""
-    return f"""<!doctype html><meta charset="utf-8"><style>{_fonts_css()}{BASE_CSS}{CARD_CSS}</style>
-<div class="fr">{bg}<div class="scrim"></div>
+    bg = f'<img class="bg" src="{bg_uri}">' if bg_uri and not transparent else ""
+    scrim = "" if transparent else '<div class="scrim"></div>'
+    clear = CLEAR_CSS if transparent else ""
+    return f"""<!doctype html><meta charset="utf-8"><style>{_fonts_css()}{BASE_CSS}{CARD_CSS}{clear}</style>
+<div class="fr">{bg}{scrim}
 <div class="v2 w">
   <div class="l">{art}<div class="{_title_class(title)}">{_e(title)}</div>
     <div class="df" style="color:{colour}">{_e(chart)}</div></div>
@@ -249,8 +257,9 @@ def find_edge() -> Path | None:
     return Path(w) if w else None
 
 
-def render_png(page: str, out: Path, edge: Path | None = None) -> Path:
-    """HTML -> 1920x1080 PNG with headless Edge."""
+def render_png(page: str, out: Path, edge: Path | None = None,
+               transparent: bool = False) -> Path:
+    """HTML -> 1920x1080 PNG with headless Edge (with an alpha channel if transparent)."""
     edge = edge or find_edge()
     if edge is None:
         raise RuntimeError("Microsoft Edge를 찾을 수 없어 카드를 만들 수 없습니다")
@@ -263,6 +272,8 @@ def render_png(page: str, out: Path, edge: Path | None = None) -> Path:
                "--no-first-run", "--allow-file-access-from-files", f"--user-data-dir={tmp}/u",
                f"--window-size={SIZE[0]},{SIZE[1]}", "--virtual-time-budget=3000",
                f"--screenshot={out}", src.as_uri()]
+        if transparent:
+            cmd.insert(-1, "--default-background-color=00000000")
         subprocess.run(cmd, capture_output=True, timeout=60)
     if not out.exists():
         raise RuntimeError(f"카드 이미지를 만들지 못했습니다: {out.name}")

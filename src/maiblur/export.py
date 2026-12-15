@@ -167,16 +167,16 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
             last_bg = None
             for si, rec in enumerate(game):
                 say(f"게임 {gi} 카드 {si + 1}/{len(game)}")
-                t_bg = (rec.segment.result_times or [rec.segment.result_start])[-1]
-                frame = src.get(t_bg)
-                bg_uri = None
-                if frame is not None:
-                    last_bg = _card_background(frame, blur, layout, detector)
-                    bg_uri = cards.write_image(last_bg, tmpd / f"g{gi}_{si}_bg.png")
+                if si == len(game) - 1:             # the summary's backdrop: last result
+                    t_bg = (rec.segment.result_times or [rec.segment.result_start])[-1]
+                    frame = src.get(t_bg)
+                    if frame is not None:
+                        last_bg = _card_background(frame, blur, layout, detector)
                 art = cards.write_image(cards.art_of(rec), tmpd / f"g{gi}_{si}_art.png")
                 arts.append(art)
-                png = cards.render_png(cards.card_html(rec, bg_uri, art),
-                                       tmpd / f"g{gi}_{si}_card.png")
+                # transparent: the card goes over the recording, which keeps playing
+                png = cards.render_png(cards.card_html(rec, None, art, transparent=True),
+                                       tmpd / f"g{gi}_{si}_card.png", transparent=True)
                 card_pngs.append(png)
                 frac(w_faces + w_cards * (sum(map(len, a.games[:gi - 1])) + si + 1) / n_cards)
             stamp = a.wall(render.song_span(game[0])[0]) or datetime.now()

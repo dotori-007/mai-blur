@@ -1,7 +1,7 @@
 """GUI state and actions, independent of the window toolkit (tested directly).
 
 Every public method returns plain JSON-able data for the web page.  Long work (analysis,
-face suggestions, export) runs on a worker thread; the page polls `job()`.
+export) runs on a worker thread; the page polls `job()`.
 """
 from __future__ import annotations
 
@@ -15,11 +15,10 @@ from pathlib import Path
 
 import cv2
 
-from .. import blur, cards, export, render
+from .. import blur, cards, export, render, sources
 from ..analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, editable_fields,
                        field_value, free_path, is_pristine, load_analysis, save_analysis,
                        set_field, track_of)
-from ..faces import FaceDetector, model_path
 from ..inputs import discover_inputs
 from ..layout import Layout, crop, load_layout
 
@@ -61,7 +60,6 @@ class Session:
         self._songdb_loader = songdb_loader
         self.job_ = Job()
         self._lock = threading.Lock()
-        self._detector: FaceDetector | None | bool = False      # False = not tried yet
 
     # ------------------------------------------------------------------ jobs
     def job(self) -> dict:
@@ -84,12 +82,6 @@ class Session:
                 job.running = False
         threading.Thread(target=work, daemon=True).start()
         return {"ok": True}
-
-    def detector(self) -> FaceDetector | None:
-        if self._detector is False:
-            m = model_path()
-            self._detector = FaceDetector(m) if m is not None else None
-        return self._detector
 
     # ------------------------------------------------------------------ inputs
     @staticmethod
@@ -216,59 +208,63 @@ class Session:
             return {"ok": False, "error": "녹화에서 플레이 화면을 읽지 못했습니다."}
         cams = [crop(f, self.layout.camera) for f in frames]
         h, w = cams[0].shape[:2]
-        return {"ok": True, "have_preset": have, "faces": cfg.faces,
+        return {"ok": True, "have_preset": have,
                 "regions": [vars(r) for r in cfg.regions], "aspect": w / h,
-                "frames": [_jpeg_uri(c) for c in cams],
-                "detector": self.detector() is not None}
+                "frames": [_jpeg_uri(c) for c in cams]}
 
-    def record_frames(self, gi: int, si: int) -> dict:
-        """Game-screen crops of the result and intro screens, to type values from."""
+    def record_frames(self, gi: int, si: int, names: list[str] | None = None) -> dict:
+        """For each field (default: the doubtful ones) the part of the recording it was
+        read from - the right screen (main / side), only the box around the value."""
         from .. import analyze as an
-        seg = self.a.games[gi][si].segment
-        want = [("결과 화면", (seg.result_times or [seg.result_start])[-1])]
-        if seg.intro_times:
-            want.append(("곡 시작 화면", seg.intro_times[len(seg.intro_times) // 2]))
+        rec = self.a.games[gi][si]
+        seg = rec.segment
+        names = list(names) if names else _sorted_fields(rec.doubtful)
         src = an.FrameSource(self.a.inputs)
-        frames = []
+        cache: dict[str, list] = {}
+
+        def frames_of(screen: str) -> list:
+            if screen not in cache:
+                cache[screen] = [f for f in (src.get(t) for t in sources.frame_times(seg, screen))
+                                 if f is not None]
+            return cache[screen]
+        out = []
         try:
-            for label, t in want:
-                f = src.get(t) if t is not None else None
-                if f is not None:
-                    frames.append({"label": label, "src": _jpeg_uri(crop(f, self.layout.main))})
+            for name in names:
+                img = None
+                for screen, keys in sources.sources_for(name):
+                    fr = frames_of(screen)
+                    if fr:
+                        img = sources.best_crop(fr, self.layout, screen, keys)
+                        break
+                label = FIELD_LABELS.get(name, name)
+                if img is None:                         # unknown region: the whole screen
+                    fr = frames_of("result")
+                    if not fr:
+                        continue
+                    img, label = crop(fr[-1], self.layout.main), "결과 화면"
+                out.append({"name": name, "label": label, "src": _jpeg_uri(img)})
         except (ValueError, OSError):
             return {"ok": False, "error": "녹화 파일을 열 수 없습니다. 파일이 옮겨졌는지 확인하세요."}
         finally:
             src.close()
-        if not frames:
+        if not out:
             return {"ok": False, "error": "녹화에서 이 곡의 화면을 읽지 못했습니다."}
-        return {"ok": True, "frames": frames}
-
-    def start_suggest(self) -> dict:
-        if self.detector() is None:
-            return {"ok": False, "error": "얼굴 인식 모델을 받지 못했습니다(인터넷 확인)."}
-
-        def fn(job: Job):
-            def say(s):
-                job.text = s
-                if "/" in s:
-                    d, n = s.rsplit(" ", 1)[-1].split("/")
-                    job.frac = int(d) / int(n)
-            regs = export.suggest(self.a, self.detector(), self.layout, say)
-            return [vars(r) for r in regs]
-        return self._run("suggest", fn)
+        return {"ok": True, "frames": out}
 
     @staticmethod
-    def blur_save(regions: list[dict], faces: bool) -> dict:
+    def blur_save(regions: list[dict]) -> dict:
+        """Fixed regions only: face detection fired on hands and the game screen far more
+        often than on faces with this camera angle, so it is not used."""
         try:
-            raw = [blur.BlurRegion(float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"]))
+            raw = [blur.BlurRegion(float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"]),
+                                   r.get("shape", "rect"), r.get("points"))
                    for r in regions]
         except (KeyError, TypeError, ValueError) as e:
             return {"ok": False, "error": f"영역 값이 잘못되었습니다: {e}"}
         regs = [r.clamped() for r in raw if r.w > 0.01 and r.h > 0.01]     # stray clicks
         if not regs:
-            return {"ok": False, "error": "블러 영역을 하나 이상 그려 주세요. 얼굴 자동 인식만으로는 "
-                                          "옆얼굴·안경을 놓칩니다."}
-        path = blur.save_preset(DEFAULT_PRESET, blur.BlurConfig(regs, bool(faces)))
+            return {"ok": False, "error": "블러 영역을 하나 이상 그려 주세요."}
+        path = blur.save_preset(DEFAULT_PRESET, blur.BlurConfig(regs, faces=False))
         return {"ok": True, "path": str(path), "count": len(regs)}
 
     # ------------------------------------------------------------------ export
@@ -287,8 +283,7 @@ class Session:
         if DEFAULT_PRESET not in blur.list_presets():
             return {"ok": False, "error": "블러 영역을 먼저 저장해 주세요."}
         cfg = blur.load_preset(DEFAULT_PRESET)
-        det = self.detector() if cfg.faces else None
-        if not cfg.regions and det is None:
+        if not cfg.regions:
             return {"ok": False, "error": "블러 영역이 없어 얼굴이 그대로 나옵니다."}
         def fn(job: Job):
             def say(s: str):
@@ -297,7 +292,7 @@ class Session:
             def frac(f: float):
                 job.frac = min(0.99, max(job.frac or 0.0, f))
             job.frac = 0.0
-            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, det, say,
+            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, None, say,
                                   frac)
             job.frac, job.text = 1.0, "완료"
             return [{"name": f.name, "path": str(f), "size": f.stat().st_size} for f in files]

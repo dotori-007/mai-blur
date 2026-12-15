@@ -223,5 +223,14 @@ button.tile:disabled { cursor: default; opacity: .4; }
 .srcview figure { margin: 0; }
 .srcview img { display: block; height: 300px; border-radius: 14px; background: #000; }
 .srcview figcaption { font-size: 12px; color: var(--ink-muted); margin-top: 4px; }
-.srcview img { height: 420px; cursor: zoom-in; }
-.srcview img.zoom { height: min(80vh, 900px); cursor: zoom-out; }
+.srcview img { height: 180px; max-width: 100%; object-fit: contain; cursor: zoom-in; }
+.srcview img.zoom { height: 360px; cursor: zoom-out; }
+
+/* shape picker (blur editor) */
+.shapes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: auto; }
+.shapes button { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 6px;
+  border: 0; border-radius: var(--radius-sm); background: rgba(255,255,255,.08); color: #fff;
+  font: 600 13px inherit; cursor: pointer; }
+.shapes button svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.shapes button[aria-pressed="true"] { background: var(--accent); }
+.shapes button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }

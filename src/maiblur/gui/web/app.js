@@ -176,14 +176,16 @@ function replaceRow(row, rec) {             // keeps the source frames open whil
   return fresh;
 }
 
-async function toggleSource(row, force) {
-  const old = row.querySelector(".srcview");
-  if (old) { if (!force) old.remove(); return; }
-  const view = document.createElement("div");
-  view.className = "srcview";
+async function toggleSource(row, force, names) {
+  let view = row.querySelector(".srcview");
+  if (view && !force) return view.remove();
+  if (!view) {
+    view = document.createElement("div");
+    view.className = "srcview";
+    row.appendChild(view);
+  }
   view.innerHTML = `<span class="sub">원본 화면 불러오는 중…</span>`;
-  row.appendChild(view);
-  const r = await api().record_frames(+row.dataset.gi, +row.dataset.si);
+  const r = await api().record_frames(+row.dataset.gi, +row.dataset.si, names || null);
   view.innerHTML = r.ok
     ? r.frames.map((f) => `<figure><img src="${f.src}" alt="${esc(f.label)}"><figcaption>${esc(f.label)}</figcaption></figure>`).join("")
     : `<span class="sub">${esc(r.error)}</span>`;
@@ -208,11 +210,11 @@ $("#songs").addEventListener("click", async (ev) => {
     ed.innerHTML = `<select>${r.fields.map((f) => `<option value="${esc(f.name)}">${esc(f.label)}</option>`).join("")}</select>
       <input placeholder="새 값"><button class="btn primary">바꾸기</button><em class="msg" style="color:var(--warn);font-size:12px"></em>`;
     row.insertBefore(ed, row.querySelector(".srcview"));
-    toggleSource(row, true);
     const sel = ed.querySelector("select"), inp = ed.querySelector("input");
     const fill = async () => { inp.value = await api().get_value(r.gi, r.si, sel.value); };
-    sel.onchange = fill;
+    sel.onchange = () => { fill(); toggleSource(row, true, [sel.value]); };
     fill();
+    toggleSource(row, true, [sel.value]);
     ed.querySelector("button").onclick = async () => {
       const res = await api().set_value(r.gi, r.si, sel.value, inp.value);
       if (!res.ok) return (ed.querySelector(".msg").textContent = res.error);
@@ -230,9 +232,11 @@ $("#songs").addEventListener("keydown", (ev) => {
 $("#to-blur").onclick = () => go("blur");
 
 // ------------------------------------------------------------------ 3. blur editor
+const HINTS = { rect: "끌어서 사각형을 그립니다", ellipse: "끌어서 원을 그립니다",
+                poly: "누른 채로 얼굴이 지나가는 곳을 따라 그립니다" };
 const Blur = {
   frames: [], imgs: [], cur: 0, regions: [], sel: -1, aspect: 16 / 9, drag: null, loaded: false,
-  HANDLE: 12,
+  tool: "rect", HANDLE: 12,
 
   async open() {
     if (this.loaded) return this.draw();
@@ -242,23 +246,34 @@ const Blur = {
     this.loaded = true;
     this.aspect = r.aspect;
     this.regions = r.regions.map((x) => ({ ...x }));
-    $("#faces").checked = r.faces;
-    if (!r.detector) {
-      $("#suggest").disabled = true;
-      $("#suggest-note").textContent = "얼굴 인식 모델 없음";
-    }
     this.imgs = await Promise.all(r.frames.map((src) => new Promise((ok) => {
       const im = new Image(); im.onload = () => ok(im); im.src = src;
     })));
     $("#thumbs").innerHTML = r.frames.map((src, i) => `<img src="${src}" data-i="${i}" alt="장면 ${i + 1}"${i ? "" : ' class="on"'}>`).join("");
-    if (!r.have_preset && r.detector && !this.regions.length) Blur.suggest();
     this.sync();
+  },
+  setTool(t) {
+    this.tool = t;
+    $$(".shapes button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.shape === t)));
+    $("#draw-hint").textContent = HINTS[t];
+    const r = this.regions[this.sel];          // a selected box/circle switches shape too
+    if (r && t !== "poly" && r.shape !== "poly") { r.shape = t; this.draw(); }
   },
   box() {                                   // where the camera image sits in the canvas
     const cv = $("#cv"), W = cv.clientWidth, H = cv.clientHeight;
     let w = W, h = W / this.aspect;
     if (h > H) { h = H; w = H * this.aspect; }
     return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+  },
+  path(g, r, b) {                           // the region's outline in canvas pixels
+    const x = b.x + r.x * b.w, y = b.y + r.y * b.h, w = r.w * b.w, h = r.h * b.h;
+    g.beginPath();
+    if (r.shape === "ellipse") g.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+    else if (r.shape === "poly") {
+      r.points.forEach(([px, py], i) => g[i ? "lineTo" : "moveTo"](x + px * w, y + py * h));
+      g.closePath();
+    } else g.rect(x, y, w, h);
+    return { x, y, w, h };
   },
   draw() {
     const cv = $("#cv"), dpr = devicePixelRatio || 1;
@@ -271,22 +286,31 @@ const Blur = {
     const b = this.box();
     g.drawImage(im, b.x, b.y, b.w, b.h);
     this.regions.forEach((r, i) => {          // preview: the region as it will look (blurred)
-      const x = b.x + r.x * b.w, y = b.y + r.y * b.h, w = r.w * b.w, h = r.h * b.h;
       g.save();
-      g.beginPath(); g.rect(x, y, w, h); g.clip();
+      this.path(g, r, b); g.clip();
       g.filter = "blur(14px)";
       g.drawImage(im, b.x, b.y, b.w, b.h);
       g.restore();
+      const { x, y, w, h } = this.path(g, r, b);
       g.lineWidth = i === this.sel ? 2.5 : 1.5;
       g.strokeStyle = i === this.sel ? "#0066FF" : "rgba(255,255,255,.85)";
-      g.strokeRect(x, y, w, h);
+      g.stroke();
       if (i === this.sel) {
+        if (r.shape !== "rect") {
+          g.save(); g.setLineDash([5, 4]); g.lineWidth = 1; g.strokeRect(x, y, w, h); g.restore();
+        }
         g.fillStyle = "#0066FF";
         [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].forEach(([hx, hy]) => {
           g.beginPath(); g.arc(hx, hy, 5, 0, Math.PI * 2); g.fill();
         });
       }
     });
+    const d = this.drag;
+    if (d && d.kind === "draw" && d.pts.length > 1) {   // the outline being drawn
+      g.beginPath();
+      d.pts.forEach(([px, py], i) => g[i ? "lineTo" : "moveTo"](b.x + px * b.w, b.y + py * b.h));
+      g.lineWidth = 2.5; g.strokeStyle = "#0066FF"; g.stroke();
+    }
   },
   sync() {
     $("#n-regions").innerHTML = `${this.regions.length}<small>개</small>`;
@@ -319,9 +343,12 @@ const Blur = {
     } else if (h) {
       this.sel = h.i;
       this.drag = { kind: "move", start: { ...this.regions[h.i] }, p };
+    } else if (this.tool === "poly") {
+      this.sel = -1;
+      this.drag = { kind: "draw", pts: [[clamp(p.x), clamp(p.y)]] };
     } else {
       const c = { x: clamp(p.x), y: clamp(p.y) };
-      this.regions.push({ x: c.x, y: c.y, w: 0, h: 0 });
+      this.regions.push({ x: c.x, y: c.y, w: 0, h: 0, shape: this.tool });
       this.sel = this.regions.length - 1;
       this.drag = { kind: "new", origin: c };
     }
@@ -330,7 +357,10 @@ const Blur = {
   move(ev) {
     if (!this.drag) return;
     const p = this.rel(ev), r = this.regions[this.sel], d = this.drag;
-    if (d.kind === "new") {
+    if (d.kind === "draw") {
+      const [lx, ly] = d.pts[d.pts.length - 1], x = clamp(p.x), y = clamp(p.y);
+      if (Math.hypot(x - lx, y - ly) > 0.008) d.pts.push([x, y]);
+    } else if (d.kind === "new") {
       const x = clamp(p.x), y = clamp(p.y);
       Object.assign(r, { x: Math.min(x, d.origin.x), y: Math.min(y, d.origin.y),
                          w: Math.abs(x - d.origin.x), h: Math.abs(y - d.origin.y) });
@@ -348,10 +378,21 @@ const Blur = {
     this.draw();
   },
   up() {
-    if (!this.drag) return;
+    const d = this.drag;
+    if (!d) return;
+    this.drag = null;
+    if (d.kind === "draw") {                  // outline -> its box + points inside the box
+      const xs = d.pts.map((q) => q[0]), ys = d.pts.map((q) => q[1]);
+      const x = Math.min(...xs), y = Math.min(...ys), w = Math.max(...xs) - x, h = Math.max(...ys) - y;
+      if (d.pts.length >= 3 && w >= 0.015 && h >= 0.015) {
+        this.regions.push({ x, y, w, h, shape: "poly",
+                            points: d.pts.map(([px, py]) => [(px - x) / w, (py - y) / h]) });
+        this.sel = this.regions.length - 1;
+      }
+      return this.sync();
+    }
     const r = this.regions[this.sel];
     if (r && (r.w < 0.015 || r.h < 0.015)) { this.regions.splice(this.sel, 1); this.sel = -1; }
-    this.drag = null;
     this.sync();
   },
   del() {
@@ -360,20 +401,12 @@ const Blur = {
     this.sel = -1;
     this.sync();
   },
-  async suggest() {
-    const r = await api().start_suggest();
-    if (!r.ok) return toast(r.error);
-    $("#suggest").disabled = true;
-    poll("suggest", (j) => { $("#suggest-note").textContent = j.text || "찾는 중…"; }, (j) => {
-      $("#suggest").disabled = false;
-      $("#suggest-note").textContent = "얼굴이 자주 나온 곳";
-      if (j.error) return toast(j.error);
-      if (!j.result.length) return toast("얼굴을 찾지 못했습니다. 직접 그려 주세요.");
-      this.regions = this.regions.concat(j.result);
-      this.sel = -1;
-      this.sync();
-      toast(`${j.result.length}개 영역을 제안했습니다. 넉넉하게 조정해 주세요.`);
-    });
+  clear() {
+    if (!this.regions.length) return;
+    this.regions = [];
+    this.sel = -1;
+    this.sync();
+    toast("영역을 모두 지웠습니다");
   },
 };
 const clamp = (v) => Math.min(1, Math.max(0, v));
@@ -390,6 +423,8 @@ $("#thumbs").addEventListener("click", (ev) => {
   Blur.draw();
 });
 $("#del-region").onclick = () => Blur.del();
+$("#clear-regions").onclick = () => Blur.clear();
+$$(".shapes button").forEach((b) => { b.onclick = () => Blur.setTool(b.dataset.shape); });
 document.addEventListener("keydown", (ev) => {
   if (S.view !== "blur" || ev.target.matches("input, select")) return;
   if (ev.key === "Delete" || ev.key === "Backspace") Blur.del();
@@ -401,9 +436,8 @@ document.addEventListener("keydown", (ev) => {
     Blur.draw();
   }
 });
-$("#suggest").onclick = () => Blur.suggest();
 $("#save-blur").onclick = async () => {
-  const r = await api().blur_save(Blur.regions, $("#faces").checked);
+  const r = await api().blur_save(Blur.regions);
   if (!r.ok) return toast(r.error, 5000);
   toast(`블러 영역 ${r.count}개를 저장했습니다`);
   go("export");

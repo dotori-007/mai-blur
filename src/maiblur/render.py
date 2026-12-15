@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .blur import BlurConfig, BlurRegion, region_px
+from .blur import BlurConfig, BlurRegion, region_mask, region_px
 from .faces import FaceTrack
 from .inputs import InputFile
 from .layout import Layout
@@ -26,6 +26,8 @@ SUMMARY_S = 5.0       # game summary at the end of a game video
 LEAD_S = 0.5          # kept before the intro
 RESULT_HOLD_S = 2.0   # result screen (score and rank in) before the card takes over
 AUDIO_FMT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+SCRIM = "0x140A1E@0.66"   # dim over the playing video behind a card (cards.BASE_CSS .scrim)
+BACKDROP = "0x2A1A33"     # behind a card when there is no video left
 FPS = 30
 SIZE = (1920, 1080)
 ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf")
@@ -49,7 +51,14 @@ class StillClip:
     duration: float
 
 
-Clip = VideoClip | StillClip
+@dataclass
+class CardClip:
+    """The result card laid over the recording that keeps playing (blurred, dimmed)."""
+    png: Path
+    video: VideoClip
+
+
+Clip = VideoClip | StillClip | CardClip
 
 
 @dataclass
@@ -84,13 +93,20 @@ def video_clips(inputs: list[InputFile], a: float, b: float) -> list[VideoClip]:
 
 
 def plan_song(rec: SongRecord, inputs: list[InputFile], card: Path | None) -> OutputPlan:
-    clips: list[Clip] = list(video_clips(inputs, *song_span(rec)))
+    a, b = song_span(rec)
+    clips: list[Clip] = list(video_clips(inputs, a, b))
     if card is not None:
-        clips.append(StillClip(card, CARD_S))
+        after = video_clips(inputs, b, b + CARD_S)
+        if len(after) == 1 and clip_len(after[0]) >= CARD_S - 0.05:
+            clips.append(CardClip(card, after[0]))
+        else:                                   # recording ends: card on a plain backdrop
+            clips.append(StillClip(card, CARD_S))
     return OutputPlan(clips)
 
 
 def clip_len(c: Clip) -> float:
+    if isinstance(c, CardClip):
+        c = c.video
     return c.end - c.start if isinstance(c, VideoClip) else c.duration
 
 
@@ -200,6 +216,20 @@ def face_boxes(tracks: list[FaceTrack], clip: VideoClip, layout: Layout
     return [((b[0], b[1], b[2] - b[0], b[3] - b[1]), "+".join(ivs)) for b, ivs in groups]
 
 
+def mask_file(blur: BlurConfig, layout: Layout) -> Path:
+    """The fixed regions as a frame-size PNG mask (cached by content in the temp dir)."""
+    import hashlib
+    import json
+    import tempfile
+
+    import cv2
+    key = json.dumps([vars(r) for r in blur.regions] + [layout.name], sort_keys=True)
+    path = Path(tempfile.gettempdir()) / f"maiblur-mask-{hashlib.sha1(key.encode()).hexdigest()[:16]}.png"
+    if not path.exists():
+        cv2.imwrite(str(path), region_mask(blur.regions, layout, *SIZE))
+    return path
+
+
 _AUDIO: dict[Path, bool] = {}
 
 
@@ -219,36 +249,62 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
     args = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y"]
     graph: list[str] = []
     labels: list[str] = []
-    fixed = [(region_px(r, layout, *SIZE), None) for r in blur.regions]
+    mask = mask_file(blur, layout) if blur.regions else None
     norm = f"scale={SIZE[0]}:{SIZE[1]},fps={FPS},format=yuv420p,setsar=1"
+    W, H = SIZE
     n_in = 0
+
+    def add(*inp: str) -> int:
+        nonlocal n_in
+        args.extend(inp)
+        n_in += 1
+        return n_in - 1
+
+    def sound(k: int, vi: int, v: VideoClip) -> None:
+        if audio(v.path):
+            graph.append(f"[{vi}:a]aresample=48000,{AUDIO_FMT}[a{k}]")
+        else:
+            si = add("-f", "lavfi", "-t", f"{v.end - v.start:.3f}", "-i",
+                     "anullsrc=channel_layout=stereo:sample_rate=48000")
+            graph.append(f"[{si}:a]{AUDIO_FMT}[a{k}]")
+
     for k, c in enumerate(plan.clips):
         if isinstance(c, VideoClip):
-            args += ["-ss", f"{c.start:.3f}", "-to", f"{c.end:.3f}", "-i", str(c.path)]
-            vi = n_in
-            n_in += 1
+            vi = add("-ss", f"{c.start:.3f}", "-to", f"{c.end:.3f}", "-i", str(c.path))
             graph.append(f"[{vi}:v]{norm}[c{k}v0]")
-            lines, vout = _blur_chain(f"c{k}v0", fixed + face_boxes(tracks, c, layout), f"c{k}")
+            cur = f"c{k}v0"
+            if mask is not None:            # fixed regions, any shape: one masked overlay
+                mi = add("-loop", "1", "-t", f"{c.end - c.start:.3f}", "-i", str(mask))
+                graph += [f"[{cur}]split[c{k}base][c{k}bi]",
+                          f"[c{k}bi]scale={W // 16}:{H // 16},scale={W}:{H},gblur=sigma=6[c{k}bl]",
+                          f"[{mi}:v]format=gray,scale={W}:{H}[c{k}mk]",
+                          f"[c{k}bl][c{k}mk]alphamerge[c{k}bm]",
+                          f"[c{k}base][c{k}bm]overlay=0:0[c{k}v1]"]
+                cur = f"c{k}v1"
+            lines, vout = _blur_chain(cur, face_boxes(tracks, c, layout), f"c{k}")
             graph += lines
-            graph.append(f"[{vout}]null[v{k}]")
-            if audio(c.path):
-                graph.append(f"[{vi}:a]aresample=48000,{AUDIO_FMT}[a{k}]")
-            else:
-                args += ["-f", "lavfi", "-t", f"{c.end - c.start:.3f}", "-i",
-                         "anullsrc=channel_layout=stereo:sample_rate=48000"]
-                graph.append(f"[{n_in}:a]{AUDIO_FMT}[a{k}]")
-                n_in += 1
+            graph.append(f"[{vout}]format=yuv420p[v{k}]")
+            sound(k, vi, c)
+        elif isinstance(c, CardClip):
+            v = c.video
+            vi = add("-ss", f"{v.start:.3f}", "-to", f"{v.end:.3f}", "-i", str(v.path))
+            pi = add("-loop", "1", "-framerate", str(FPS), "-t", f"{v.end - v.start:.3f}",
+                     "-i", str(c.png))
+            graph += [f"[{vi}:v]{norm},scale={W // 10}:{H // 10},gblur=sigma=2,"
+                      f"scale={W}:{H},drawbox=c={SCRIM}:t=fill[c{k}bg]",
+                      f"[{pi}:v]scale={W}:{H},format=rgba[c{k}card]",
+                      f"[c{k}bg][c{k}card]overlay=0:0,format=yuv420p[v{k}]"]
+            sound(k, vi, v)
         else:
-            args += ["-loop", "1", "-framerate", str(FPS), "-t", f"{c.duration:.3f}",
-                     "-i", str(c.png)]
-            vi = n_in
-            n_in += 1
-            args += ["-f", "lavfi", "-t", f"{c.duration:.3f}", "-i",
-                     "anullsrc=channel_layout=stereo:sample_rate=48000"]
-            ai = n_in
-            n_in += 1
-            graph.append(f"[{vi}:v]{norm}[v{k}]")
-            graph.append(f"[{ai}:a]{AUDIO_FMT}[a{k}]")
+            vi = add("-loop", "1", "-framerate", str(FPS), "-t", f"{c.duration:.3f}",
+                     "-i", str(c.png))
+            bi = add("-f", "lavfi", "-i",
+                     f"color=c={BACKDROP}:s={W}x{H}:r={FPS}:d={c.duration:.3f}")
+            ai = add("-f", "lavfi", "-t", f"{c.duration:.3f}", "-i",
+                     "anullsrc=channel_layout=stereo:sample_rate=48000")
+            graph += [f"[{vi}:v]scale={W}:{H},format=rgba[c{k}p]",
+                      f"[{bi}:v][c{k}p]overlay=0:0,{norm}[v{k}]",
+                      f"[{ai}:a]{AUDIO_FMT}[a{k}]"]
         labels.append(f"[v{k}][a{k}]")
     graph.append(f"{''.join(labels)}concat=n={len(plan.clips)}:v=1:a=1[vout][aout]")
     args += ["-filter_complex", ";".join(graph), "-map", "[vout]", "-map", "[aout]",

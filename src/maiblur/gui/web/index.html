@@ -99,6 +99,7 @@
             <div>
               <div class="label">카메라 화면</div>
               <h2 class="title" style="font-size:22px">얼굴이 지나가는 곳을 모두 덮으세요</h2>
+              <div class="sub" id="draw-hint">끌어서 사각형을 그립니다</div>
             </div>
             <div class="row" style="margin-left:auto">
               <button class="btn" id="del-region" disabled>선택 영역 삭제</button>
@@ -108,16 +109,20 @@
           <div class="thumbs" id="thumbs"></div>
         </div>
         <div class="tile dark c2">
-          <div class="label">영역 밖에서 얼굴이 잡히면 그 구간만 더 블러</div>
-          <label class="switch"><input type="checkbox" id="faces" checked><i></i>얼굴 자동 블러</label>
+          <div class="label">그리는 모양 · 고른 영역에 누르면 모양이 바뀝니다</div>
+          <div class="shapes" role="group" aria-label="그리는 모양">
+            <button data-shape="rect" aria-pressed="true"><svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg>사각형</button>
+            <button data-shape="ellipse" aria-pressed="false"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"/></svg>원형</button>
+            <button data-shape="poly" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M5 15c1-6 6-10 11-8 4 2 3 8-2 10-4 1.5-8 1-9-2z"/></svg>직접 그리기</button>
+          </div>
         </div>
         <div class="tile c1">
           <div class="label">블러 영역</div>
           <div class="big" id="n-regions">0<small>개</small></div>
         </div>
-        <button class="tile c1" id="suggest">
-          <div class="label" id="suggest-note">얼굴이 자주 나온 곳</div>
-          <div class="go" style="font-size:19px">자동 제안</div>
+        <button class="tile c1" id="clear-regions">
+          <div class="label">처음부터 다시</div>
+          <div class="go" style="font-size:19px">모두 지우기</div>
         </button>
         <button class="tile blue c2" id="save-blur">
           <div class="label" id="save-note">다음부터 그대로 씁니다</div>
