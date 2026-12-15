@@ -7,9 +7,9 @@ A song is TRACK_INTRO -> PLAY -> RESULT.  Tolerances (see tests):
 * a gap > MAX_GAP seconds between samples (a recording cut, e.g. between two files) closes
   the song in progress - incomplete unless its result was already seen - and whatever comes
   after the gap starts a new song (a PLAY after the gap is a song recorded from mid-play);
-* an OTHER run or a recording gap of >= GAME_BREAK_OTHER seconds ends the game; shorter OTHER runs (e.g. the
-  pre-start OPTION screen between intro and play) and any SONG_SELECT/TRANSITION belong to
-  the current song / gap between songs;
+* an OTHER run or a recording gap of >= GAME_BREAK_OTHER seconds ends the game; shorter
+  OTHER runs (e.g. the pre-start OPTION screen between intro and play) and any
+  SONG_SELECT/TRANSITION belong to the current song / gap between songs;
 * ``track`` (intro reads, and the sub monitor during play) changing starts a new song,
   returning to 1 (when known) a new game.
 """

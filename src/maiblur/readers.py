@@ -24,8 +24,8 @@ penalties for failed cross-checks) for `SongRecord.confidence`.  The `*_detail` 
 the set of *doubtful fields*: every value keeps its own confidence (its glyphs' minimum times
 the penalties attributed to it), and a field below CONFIDENCE_OK - or an optional field that
 came back None because it was unreadable - is doubtful.  Field names: "track", "track_total",
-"difficulty", "chart_type", "level", "prev_achievement", "prev_dx_score" (intro); "achievement", "combo", "fast", "late",
-"dx_score", "rating", "judgements.<row>.<col>" (result).  A rank-logo disagreement is charged
+"difficulty", "chart_type", "level", "prev_achievement", "prev_dx_score" (intro);
+"achievement", "combo", "fast", "late", "dx_score", "rating", "judgements.<row>.<col>" (result).  A rank-logo disagreement is charged
 to "achievement" (the rank is derived from it), a DX max that does not fit the table to
 "dx_score" and the (up to 3) weakest table cells, a combo badge disagreement to "combo".
 Difficulty and chart type are colour tests: doubtful when the card-border colour is close to

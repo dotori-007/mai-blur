@@ -14,8 +14,8 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from pathlib import Path
 from importlib import resources
+from pathlib import Path
 from typing import TextIO
 
 import cv2
