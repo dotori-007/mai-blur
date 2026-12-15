@@ -15,8 +15,8 @@ import numpy as np
 
 from . import cards, render
 from .analyze import Analysis, FrameSource, track_of
-from .blur import BlurConfig, BlurRegion, apply_regions, blur_box, region_px
-from .faces import (PAD, Box, FaceDetector, FaceTrack, outside, pad_box, suggest_regions,
+from .blur import BlurConfig, BlurRegion
+from .faces import (Box, FaceDetector, FaceTrack, outside, suggest_regions,
                     track_boxes)
 from .layout import Layout, crop
 from .records import SongRecord
@@ -105,18 +105,6 @@ def editor_frames(a: Analysis, n: int = 8) -> list[np.ndarray]:
         src.close()
 
 
-def _card_background(frame: np.ndarray, blur: BlurConfig, layout: Layout,
-                     detector: FaceDetector | None) -> np.ndarray:
-    """Result frame for the card backdrop with the same face protection as the video."""
-    bg = apply_regions(frame, blur, layout)
-    if detector is not None and blur.faces:
-        H, W = bg.shape[:2]
-        for b in detector.detect(crop(frame, layout.camera)):
-            if outside(b, blur.regions):
-                blur_box(bg, region_px(BlurRegion(*pad_box(b, PAD)).clamped(), layout, W, H))
-    return bg
-
-
 def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: str,
            ffmpeg: Path, detector: FaceDetector | None = None,
            progress: Progress | None = None,
@@ -131,11 +119,13 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
     w_faces, w_cards = (0.15 if faces_on else 0.0), 0.05
     w_enc = 1.0 - w_faces - w_cards
     n_cards = sum(len(g) for g in a.games)
-    song_s = [[sum(render.clip_len(c) for c in render.plan_song(r, a.inputs, None).clips)
-               + render.CARD_S for r in g] for g in a.games]
-    total_s = sum((sum(g) if mode in ("song", "both") else 0)
-                  + (sum(g) + render.SUMMARY_S if mode in ("game", "both") else 0)
-                  for g in song_s) or 1.0
+    card = Path("card.png")                 # lengths only: the plans with stand-in cards
+    song_s = [[render.plan_len(render.plan_song(r, a.inputs, card)) for r in g] for g in a.games]
+    game_s = [render.plan_len(render.plan_game(g, a.inputs, [card] * len(g), card, [""] * len(g)))
+              for g in a.games]
+    total_s = sum((sum(s) if mode in ("song", "both") else 0)
+                  + (gs if mode in ("game", "both") else 0)
+                  for s, gs in zip(song_s, game_s)) or 1.0
     done_s = [0.0]
 
     def encode(args: list[str], length: float) -> None:
@@ -158,20 +148,13 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
         tracks = [t for t in track_boxes(dets) if outside(t.box, blur.regions)]
         say(f"영역 밖 얼굴 구간 {len(tracks)}개")
     written: list[Path] = []
-    src = FrameSource(a.inputs)
     with tempfile.TemporaryDirectory(prefix="maiblur-export-") as tmp:
         tmpd = Path(tmp)
         for gi, game in enumerate(a.games, 1):
             card_pngs: list[Path | None] = []
             arts: list[str | None] = []
-            last_bg = None
             for si, rec in enumerate(game):
                 say(f"게임 {gi} 카드 {si + 1}/{len(game)}")
-                if si == len(game) - 1:             # the summary's backdrop: last result
-                    t_bg = (rec.segment.result_times or [rec.segment.result_start])[-1]
-                    frame = src.get(t_bg)
-                    if frame is not None:
-                        last_bg = _card_background(frame, blur, layout, detector)
                 art = cards.write_image(cards.art_of(rec), tmpd / f"g{gi}_{si}_art.png")
                 arts.append(art)
                 # transparent: the card goes over the recording, which keeps playing
@@ -192,19 +175,17 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                            song_s[gi - 1][si])
                     written.append(out)
             if mode in ("game", "both"):
-                bg_uri = (cards.write_image(last_bg, tmpd / f"g{gi}_sum_bg.png")
-                          if last_bg is not None else None)
                 when = stamp.strftime("%Y년 %m월 %d일 %H:%M")
-                summary = cards.render_png(cards.summary_html(game, when, bg_uri, arts),
-                                           tmpd / f"g{gi}_summary.png")
+                # transparent: it slides in over the last card's still-playing background
+                summary = cards.render_png(cards.summary_html(game, when, None, arts, True),
+                                           tmpd / f"g{gi}_summary.png", transparent=True)
                 plan = render.plan_game(game, a.inputs, card_pngs, summary,
                                         [song_label(r) for r in game])
                 out = out_dir / f"{base}_G{gi}_game.mp4"
                 say(f"게임 영상 {out.name}")
                 encode(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks, out, encoder),
-                       sum(song_s[gi - 1]) + render.SUMMARY_S)
+                       game_s[gi - 1])
                 chap = out.with_name(out.stem + "_chapters.txt")
                 chap.write_text(render.chapters_text(plan.chapters), encoding="utf-8")
                 written += [out, chap]
-    src.close()
     return written

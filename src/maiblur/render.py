@@ -21,7 +21,14 @@ from .inputs import InputFile
 from .layout import Layout
 from .records import SongRecord
 
-CARD_S = 4.0          # result card after each song
+CARD_S = 5.0          # result card after each song (with its slide in and out)
+IN_S = 0.7            # blur in + card slides up
+OUT_S = 0.6           # card slides down ...
+CLEAR_S = 0.7         # ... and the blur clears onto the next screen
+T_OUT = CARD_S - 1.1  # when the card starts to leave
+SLIDE_S = 0.8         # card slides left as the summary comes in
+CUT_AT = 2.2          # behind the card: jump to just before the next song
+END_FADE_S = 0.8      # the game video fades to black at its end
 SUMMARY_S = 5.0       # game summary at the end of a game video
 LEAD_S = 0.5          # kept before the intro
 RESULT_HOLD_S = 2.0   # result screen (score and rank in) before the card takes over
@@ -53,9 +60,14 @@ class StillClip:
 
 @dataclass
 class CardClip:
-    """The result card laid over the recording that keeps playing (blurred, dimmed)."""
+    """The result card over the recording that keeps playing: the blur comes in, the card
+    slides up and holds, then slides down and the blur clears - or, with `summary`, slides
+    left as the summary comes in from the right.  With two background parts the cut between
+    them hides under the card, and the second runs straight into the next song."""
     png: Path
-    video: VideoClip
+    video: list[VideoClip]
+    duration: float
+    summary: Path | None = None
 
 
 Clip = VideoClip | StillClip | CardClip
@@ -92,22 +104,41 @@ def video_clips(inputs: list[InputFile], a: float, b: float) -> list[VideoClip]:
     return out
 
 
-def plan_song(rec: SongRecord, inputs: list[InputFile], card: Path | None) -> OutputPlan:
+def plan_song(rec: SongRecord, inputs: list[InputFile], card: Path | None,
+              next_start: float | None = None, summary: Path | None = None) -> OutputPlan:
+    """next_start: where the next song's clip begins (the card's background leads into it);
+    summary: the game summary slides in after this card (last song of a game video)."""
     a, b = song_span(rec)
     clips: list[Clip] = list(video_clips(inputs, a, b))
-    if card is not None:
-        after = video_clips(inputs, b, b + CARD_S)
-        if len(after) == 1 and clip_len(after[0]) >= CARD_S - 0.05:
-            clips.append(CardClip(card, after[0]))
-        else:                                   # recording ends: card on a plain backdrop
-            clips.append(StillClip(card, CARD_S))
+    if card is None:
+        return OutputPlan(clips)
+    dur = CARD_S if summary is None else T_OUT + SLIDE_S + SUMMARY_S
+    after = video_clips(inputs, b, b + dur)
+    if not after or after[0].t_global > b + 0.05 or clip_len(after[0]) < 0.5:  # recording ends
+        clips.append(StillClip(card, CARD_S))
+        if summary is not None:
+            clips.append(StillClip(summary, SUMMARY_S))
+        return OutputPlan(clips)
+    first, bg = after[0], [after[0]]
+    if summary is None and next_start is not None:
+        tail = dur - CUT_AT
+        nxt = video_clips(inputs, next_start - tail, next_start)
+        if (len(nxt) == 1 and clip_len(nxt[0]) >= tail - 0.05 and clip_len(first) >= CUT_AT
+                and next_start - tail >= b + CUT_AT):
+            bg = [VideoClip(first.path, first.start, first.start + CUT_AT, first.t_global),
+                  nxt[0]]
+    clips.append(CardClip(card, bg, dur, summary))
     return OutputPlan(clips)
 
 
 def clip_len(c: Clip) -> float:
     if isinstance(c, CardClip):
-        c = c.video
+        return c.duration
     return c.end - c.start if isinstance(c, VideoClip) else c.duration
+
+
+def plan_len(plan: OutputPlan) -> float:
+    return sum(clip_len(c) for c in plan.clips)
 
 
 def plan_game(recs: list[SongRecord], inputs: list[InputFile], cards: list[Path | None],
@@ -115,12 +146,21 @@ def plan_game(recs: list[SongRecord], inputs: list[InputFile], cards: list[Path 
     clips: list[Clip] = []
     chapters: list[Chapter] = []
     t = 0.0
-    for rec, card, label in zip(recs, cards, labels):
+    shown = summary is None
+    for i, (rec, card, label) in enumerate(zip(recs, cards, labels)):
+        last = i == len(recs) - 1
+        nxt = song_span(recs[i + 1])[0] if not last else None
         chapters.append(Chapter(t, label))
-        for c in plan_song(rec, inputs, card).clips:
+        for c in plan_song(rec, inputs, card, nxt, summary if last else None).clips:
+            if isinstance(c, CardClip) and c.summary is not None:
+                chapters.append(Chapter(t + T_OUT, "오늘의 기록"))
+                shown = True
+            elif isinstance(c, StillClip) and summary is not None and c.png == summary:
+                chapters.append(Chapter(t, "오늘의 기록"))
+                shown = True
             clips.append(c)
             t += clip_len(c)
-    if summary is not None:
+    if not shown:
         chapters.append(Chapter(t, "오늘의 기록"))
         clips.append(StillClip(summary, SUMMARY_S))
     return OutputPlan(clips, chapters)
@@ -176,7 +216,7 @@ def _blur_chain(src: str, boxes: list[tuple[tuple[int, int, int, int], str | Non
     W, H = SIZE
     n = len(boxes)
     lines = [f"[{src}]split[{tag}base][{tag}bi]",
-             f"[{tag}bi]scale={W // 16}:{H // 16},scale={W}:{H},gblur=sigma=6"
+             f"[{tag}bi]scale={W // 48}:{H // 48},scale={W}:{H},gblur=sigma=10"
              + (f",split={n}" if n > 1 else "") + "".join(f"[{tag}bl{k}]" for k in range(n))]
     cur = f"{tag}base"
     for k, ((x, y, w, h), enable) in enumerate(boxes):
@@ -260,41 +300,37 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
         n_in += 1
         return n_in - 1
 
-    def sound(k: int, vi: int, v: VideoClip) -> None:
+    def sound(out: str, vi: int, v: VideoClip) -> None:
         if audio(v.path):
-            graph.append(f"[{vi}:a]aresample=48000,{AUDIO_FMT}[a{k}]")
+            graph.append(f"[{vi}:a]aresample=48000,{AUDIO_FMT},asetpts=PTS-STARTPTS[{out}]")
         else:
             si = add("-f", "lavfi", "-t", f"{v.end - v.start:.3f}", "-i",
                      "anullsrc=channel_layout=stereo:sample_rate=48000")
-            graph.append(f"[{si}:a]{AUDIO_FMT}[a{k}]")
+            graph.append(f"[{si}:a]{AUDIO_FMT}[{out}]")
+
+    def masked(cur: str, length: float, tag: str) -> str:
+        """Fixed regions, any shape: one masked overlay of a blurred copy."""
+        if mask is None:
+            return cur
+        mi = add("-loop", "1", "-t", f"{length:.3f}", "-i", str(mask))
+        graph.extend([f"[{cur}]split[{tag}base][{tag}bi]",
+                      f"[{tag}bi]scale={W // 48}:{H // 48},scale={W}:{H},gblur=sigma=10[{tag}bl]",
+                      f"[{mi}:v]format=gray,scale={W}:{H}[{tag}mk]",
+                      f"[{tag}bl][{tag}mk]alphamerge[{tag}bm]",
+                      f"[{tag}base][{tag}bm]overlay=0:0[{tag}m]"])
+        return f"{tag}m"
 
     for k, c in enumerate(plan.clips):
         if isinstance(c, VideoClip):
             vi = add("-ss", f"{c.start:.3f}", "-to", f"{c.end:.3f}", "-i", str(c.path))
             graph.append(f"[{vi}:v]{norm}[c{k}v0]")
-            cur = f"c{k}v0"
-            if mask is not None:            # fixed regions, any shape: one masked overlay
-                mi = add("-loop", "1", "-t", f"{c.end - c.start:.3f}", "-i", str(mask))
-                graph += [f"[{cur}]split[c{k}base][c{k}bi]",
-                          f"[c{k}bi]scale={W // 16}:{H // 16},scale={W}:{H},gblur=sigma=6[c{k}bl]",
-                          f"[{mi}:v]format=gray,scale={W}:{H}[c{k}mk]",
-                          f"[c{k}bl][c{k}mk]alphamerge[c{k}bm]",
-                          f"[c{k}base][c{k}bm]overlay=0:0[c{k}v1]"]
-                cur = f"c{k}v1"
+            cur = masked(f"c{k}v0", c.end - c.start, f"c{k}")
             lines, vout = _blur_chain(cur, face_boxes(tracks, c, layout), f"c{k}")
             graph += lines
             graph.append(f"[{vout}]format=yuv420p[v{k}]")
-            sound(k, vi, c)
+            sound(f"a{k}", vi, c)
         elif isinstance(c, CardClip):
-            v = c.video
-            vi = add("-ss", f"{v.start:.3f}", "-to", f"{v.end:.3f}", "-i", str(v.path))
-            pi = add("-loop", "1", "-framerate", str(FPS), "-t", f"{v.end - v.start:.3f}",
-                     "-i", str(c.png))
-            graph += [f"[{vi}:v]{norm},scale={W // 10}:{H // 10},gblur=sigma=2,"
-                      f"scale={W}:{H},drawbox=c={SCRIM}:t=fill[c{k}bg]",
-                      f"[{pi}:v]scale={W}:{H},format=rgba[c{k}card]",
-                      f"[c{k}bg][c{k}card]overlay=0:0,format=yuv420p[v{k}]"]
-            sound(k, vi, v)
+            graph += _card_graph(c, k, add, sound, masked, norm)
         else:
             vi = add("-loop", "1", "-framerate", str(FPS), "-t", f"{c.duration:.3f}",
                      "-i", str(c.png))
@@ -311,6 +347,61 @@ def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout
              "-c:v", encoder, *QUALITY.get(encoder, []), "-pix_fmt", "yuv420p",
              "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
     return args
+
+
+def _ease_out(p: str) -> str:            # 1 -> 0, fast then slow
+    return f"pow(1-{p},3)"
+
+
+def _ease_inout(p: str) -> str:          # 0 -> 1, slow - fast - slow
+    return f"if(lt({p},0.5),4*pow({p},3),1-pow(2-2*{p},3)/2)"
+
+
+def _card_graph(c: CardClip, k: int, add, sound, masked, norm: str) -> list[str]:
+    """Background (one or two parts, padded to the card's length) -> privacy blur -> a dimmed
+    blur that fades in (and out) -> the card (and the summary) moving over it."""
+    W, H, T = SIZE[0], SIZE[1], c.duration
+    g: list[str] = []
+    for j, v in enumerate(c.video):
+        vi = add("-ss", f"{v.start:.3f}", "-to", f"{v.end:.3f}", "-i", str(v.path))
+        g.append(f"[{vi}:v]{norm},setpts=PTS-STARTPTS[c{k}p{j}]")
+        sound(f"c{k}s{j}", vi, v)
+    if len(c.video) == 2:            # result fades out, the next screen's sound fades in
+        l0, l1 = (v.end - v.start for v in c.video)
+        g += [f"[c{k}s0]afade=t=out:st=0.4:d={max(0.1, l0 - 0.4):.3f}[c{k}f0]",
+              f"[c{k}s1]afade=t=in:st={max(0.0, l1 - 1.5):.3f}:d=1.5[c{k}f1]",
+              f"[c{k}p0][c{k}f0][c{k}p1][c{k}f1]concat=n=2:v=1:a=1[c{k}bv][c{k}ba]"]
+        fade = ""
+    else:
+        g += [f"[c{k}p0]null[c{k}bv]", f"[c{k}s0]anull[c{k}ba]"]
+        fade = (f",afade=t=out:st={T - 2:.3f}:d=2" if c.summary is not None
+                else f",afade=t=out:st=1:d={T - 1:.3f}")
+    g += [f"[c{k}bv]tpad=stop_mode=clone:stop_duration={T:.3f},trim=duration={T:.3f}[c{k}pd]",
+          f"[c{k}ba]apad,atrim=duration={T:.3f}{fade}[a{k}]"]
+    cur = masked(f"c{k}pd", T, f"c{k}")
+    clear = (f",fade=t=out:st={T - CLEAR_S:.3f}:d={CLEAR_S}:alpha=1"
+             if c.summary is None else "")
+    g += [f"[{cur}]split[c{k}sh][c{k}tb]",
+          f"[c{k}tb]scale={W // 10}:{H // 10},gblur=sigma=2,scale={W}:{H},"
+          f"drawbox=c={SCRIM}:t=fill,format=yuva420p,"
+          f"fade=t=in:st=0:d={IN_S - 0.2:.2f}:alpha=1{clear}[c{k}bl]",
+          f"[c{k}sh][c{k}bl]overlay=0:0[c{k}bg]"]
+    pi = add("-loop", "1", "-framerate", str(FPS), "-t", f"{T:.3f}", "-i", str(c.png))
+    g.append(f"[{pi}:v]scale={W}:{H},format=rgba[c{k}card]")
+    p_in = f"clip(t/{IN_S},0,1)"
+    y = f"{H}*{_ease_out(p_in)}"
+    if c.summary is None:
+        p_out = f"clip((t-{T_OUT})/{OUT_S},0,1)"
+        g.append(f"[c{k}bg][c{k}card]overlay=x=0:y='{y}+{H}*pow({p_out},3)':eval=frame,"
+                 f"format=yuv420p[v{k}]")
+        return g
+    si = add("-loop", "1", "-framerate", str(FPS), "-t", f"{T:.3f}", "-i", str(c.summary))
+    x = f"-{W}*{_ease_inout(f'clip((t-{T_OUT})/{SLIDE_S},0,1)')}"
+    g += [f"[{si}:v]scale={W}:{H},format=rgba[c{k}sum]",
+          f"[c{k}bg][c{k}card]overlay=x='{x}':y='{y}':eval=frame[c{k}o]",
+          f"[c{k}o][c{k}sum]overlay=x='{W}+{x}':y=0:eval=frame,"
+          f"fade=t=out:st={T - END_FADE_S:.3f}:d={END_FADE_S},format=yuv420p[v{k}]"]
+    return g
 
 
 _ACTIVE: set[subprocess.Popen] = set()

@@ -101,7 +101,7 @@ $("#analyze").onclick = async () => {
     }
     $("#rec-state").textContent = "분석 완료";
     $("#rec-text").textContent = `${j.result.songs}곡 · 저장: ${j.result.path}`;
-    go("review");
+    toReviewOrBlur();
   });
 };
 
@@ -113,10 +113,19 @@ $("#open-prev").onclick = async () => {
   if (r.missing && r.missing.length) toast(`녹화 파일이 없습니다: ${r.missing.join(", ")}`, 6000);
   $("#rec-state").textContent = "불러옴";
   $("#rec-text").textContent = r.path;
-  go("review");
+  toReviewOrBlur();
 };
 
 // ------------------------------------------------------------------ 2. review
+async function toReviewOrBlur() {     // nothing to check: straight on to the blur regions
+  const s = await api().summary();
+  if (s.ok !== false && s.doubtful === 0) {
+    S.reached.review = true;
+    go("blur");
+    toast("확인할 값이 없어 바로 블러 단계로 넘어왔습니다");
+  } else go("review");
+}
+
 function setSummary(s) {
   $("#n-songs").innerHTML = `${s.songs}<small>곡</small>`;
   $("#n-doubt").innerHTML = `${s.doubtful}<small>개</small>`;
@@ -259,6 +268,18 @@ const Blur = {
     const r = this.regions[this.sel];          // a selected box/circle switches shape too
     if (r && t !== "poly" && r.shape !== "poly") { r.shape = t; this.draw(); }
   },
+  soft(im) {                                // the camera image ~20 blocks across, once
+    if (!im._soft) {
+      const c = document.createElement("canvas");
+      c.width = 20; c.height = Math.max(1, Math.round(20 * im.naturalHeight / im.naturalWidth));
+      const t = document.createElement("canvas");      // two steps: a smooth average
+      t.width = c.width * 4; t.height = c.height * 4;
+      t.getContext("2d").drawImage(im, 0, 0, t.width, t.height);
+      c.getContext("2d").drawImage(t, 0, 0, c.width, c.height);
+      im._soft = c;
+    }
+    return im._soft;
+  },
   box() {                                   // where the camera image sits in the canvas
     const cv = $("#cv"), W = cv.clientWidth, H = cv.clientHeight;
     let w = W, h = W / this.aspect;
@@ -288,8 +309,8 @@ const Blur = {
     this.regions.forEach((r, i) => {          // preview: the region as it will look (blurred)
       g.save();
       this.path(g, r, b); g.clip();
-      g.filter = "blur(14px)";
-      g.drawImage(im, b.x, b.y, b.w, b.h);
+      g.imageSmoothingQuality = "high";        // like the export: scaled down and up -
+      g.drawImage(this.soft(im), b.x, b.y, b.w, b.h);   // no thin edge as CSS blur() has
       g.restore();
       const { x, y, w, h } = this.path(g, r, b);
       g.lineWidth = i === this.sel ? 2.5 : 1.5;

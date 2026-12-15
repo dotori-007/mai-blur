@@ -212,7 +212,7 @@ def card_html(rec: SongRecord, bg_uri: str | None, art_uri: str | None,
 
 
 def summary_html(recs: list[SongRecord], when: str, bg_uri: str | None,
-                 art_uris: list[str | None]) -> str:
+                 art_uris: list[str | None], transparent: bool = False) -> str:
     ratings = [r.result.rating for r in recs if r.result.rating is not None]
     rating = ""
     if ratings:
@@ -233,10 +233,12 @@ def summary_html(recs: list[SongRecord], when: str, bg_uri: str | None,
   <div class="pc D">{r.achievement:.4f}%</div>
   <div class="rr"><div class="r D rk">{_e(r.rank)}</div><div class="x fc">{combo}</div></div>
   <div class="dl D {state}">{_e(dtext)}</div></div>""")
-    bg = f'<img class="bg" src="{bg_uri}">' if bg_uri else ""
+    bg = f'<img class="bg" src="{bg_uri}">' if bg_uri and not transparent else ""
+    scrim = "" if transparent else '<div class="scrim"></div>'
+    clear = CLEAR_CSS if transparent else ""
     many = " many" if len(recs) > 3 else ""
-    return f"""<!doctype html><meta charset="utf-8"><style>{_fonts_css()}{BASE_CSS}{SUMMARY_CSS}</style>
-<div class="fr">{bg}<div class="scrim"></div>
+    return f"""<!doctype html><meta charset="utf-8"><style>{_fonts_css()}{BASE_CSS}{SUMMARY_CSS}{clear}</style>
+<div class="fr">{bg}{scrim}
 <div class="w A{many}">
   <div class="hd"><div><div class="when mut">{_e(when)}</div>
     <div class="ttl D">오늘의 {len(recs)}곡</div></div>{rating}</div>
