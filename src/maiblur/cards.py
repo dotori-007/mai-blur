@@ -1,5 +1,5 @@
-"""Result cards and the game summary: HTML in the approved mock-up style
-(docs/superpowers/specs/assets/result-card.html, game-summary.html), rendered to 1920x1080
+"""Result cards and the game summary: HTML in the approved mock-up style,
+rendered to 1920x1080
 PNGs by the Edge that ships with Windows (headless) - nothing to bundle.
 """
 from __future__ import annotations

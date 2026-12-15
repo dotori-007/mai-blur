@@ -138,21 +138,11 @@ mai-blur/
 │   ├── cards.py              결과 카드 / 오늘의 기록 HTML
 │   ├── layouts/              기본 화면 배치 (woorigame2)
 │   └── gui/                  pywebview 창 프로그램 (web/ 화면)
-├── tests/                    pytest (테스트 화면은 카메라를 가린 이미지)
 └── tools/                    개발용 도구
 ```
 
----
-
-## 개발 및 테스트
-
-```bash
-.venv\Scripts\python -m pip install -e .[gui,dev]
-.venv\Scripts\python -m pytest -m "not network"
-```
-
-- 실제 녹화로 하는 느린 테스트(`-m slow`)는 원본이 있는 폴더를 `MAIBLUR_SAMPLES` 환경 변수로 지정해서 실행합니다.
 - 원본 녹화, 분석 결과, 만든 영상은 커밋하지 않습니다 (`.gitignore`).
+- 테스트 코드와 설계 문서는 개발자 PC에만 두고 저장소에는 올리지 않습니다.
 
 ---
 

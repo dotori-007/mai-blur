@@ -14,3 +14,6 @@ build/
 dist/
 # exported videos and chapter files
 output/
+# dev-only: tests and design notes stay local
+tests/
+docs/superpowers/
