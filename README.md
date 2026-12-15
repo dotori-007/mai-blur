@@ -131,14 +131,13 @@ mai-blur render analysis.json [--mode song|game|both] [--preset 이름] [--out �
 ```
 mai-blur/
 ├── start.bat / setup.bat     더블클릭 실행 / 설치
-├── src/maiblur/
-│   ├── analyze.py            녹화 분석 (화면 판별 → 기록 읽기)
-│   ├── readers.py            결과·곡 소개 화면에서 값 읽기
-│   ├── render.py, export.py  FFmpeg로 블러 영상과 결과 카드 만들기
-│   ├── cards.py              결과 카드 / 오늘의 기록 HTML
-│   ├── layouts/              기본 화면 배치 (woorigame2)
-│   └── gui/                  pywebview 창 프로그램 (web/ 화면)
-└── tools/                    개발용 도구
+└── src/maiblur/
+    ├── analyze.py            녹화 분석 (화면 판별 → 기록 읽기)
+    ├── readers.py            결과·곡 소개 화면에서 값 읽기
+    ├── render.py, export.py  FFmpeg로 블러 영상과 결과 카드 만들기
+    ├── cards.py              결과 카드 / 오늘의 기록 HTML
+    ├── layouts/              기본 화면 배치 (woorigame2)
+    └── gui/                  pywebview 창 프로그램 (web/ 화면)
 ```
 
 - 원본 녹화, 분석 결과, 만든 영상은 커밋하지 않습니다 (`.gitignore`).

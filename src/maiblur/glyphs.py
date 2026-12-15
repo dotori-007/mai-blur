@@ -9,7 +9,7 @@ cross-correlation against the font's templates.
 
 A font is a directory of PNG canvases, one per character (``3.png``, ``dot.png``...;
 optional variants ``3_1.png``).  They are built from labelled fixtures by
-``tools/build_glyphs.py``.
+the dev-only ``tools/build_glyphs.py`` (kept out of the repository).
 """
 from __future__ import annotations
 

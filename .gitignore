@@ -16,4 +16,5 @@ dist/
 output/
 # dev-only: tests and design notes stay local
 tests/
+tools/
 docs/superpowers/
