@@ -1,0 +1,242 @@
+"""Cut plan and FFmpeg rendering: per-song and per-game videos with the face blur, the
+result cards and the game summary, plus YouTube chapter text.
+
+Python decides what goes where (clips, blur boxes, face intervals); one FFmpeg run per
+output file does the decoding, blurring, compositing and encoding.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .blur import BlurConfig, BlurRegion, region_px
+from .faces import FaceTrack
+from .inputs import InputFile
+from .layout import Layout
+from .records import SongRecord
+
+CARD_S = 4.0          # result card after each song
+SUMMARY_S = 5.0       # game summary at the end of a game video
+LEAD_S = 0.5          # kept before the intro / after the last result frame
+FPS = 30
+SIZE = (1920, 1080)
+ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf")
+QUALITY = {"h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+           "h264_qsv": ["-global_quality", "21"],
+           "h264_amf": ["-rc", "cqp", "-qp_i", "21", "-qp_p", "21"],
+           "libx264": ["-preset", "veryfast", "-crf", "20"]}
+
+
+@dataclass
+class VideoClip:
+    path: Path
+    start: float          # seconds in the file
+    end: float
+    t_global: float       # global time of `start` (for face intervals)
+
+
+@dataclass
+class StillClip:
+    png: Path
+    duration: float
+
+
+Clip = VideoClip | StillClip
+
+
+@dataclass
+class Chapter:
+    start: float
+    label: str
+
+
+@dataclass
+class OutputPlan:
+    clips: list[Clip]
+    chapters: list[Chapter] = field(default_factory=list)
+
+
+def song_span(rec: SongRecord) -> tuple[float, float]:
+    seg = rec.segment
+    start = seg.intro_start if seg.intro_start is not None else seg.play_start
+    end = seg.result_end if seg.result_end is not None else seg.result_start
+    return max(0.0, start - LEAD_S), end + LEAD_S
+
+
+def video_clips(inputs: list[InputFile], a: float, b: float) -> list[VideoClip]:
+    """Global span [a, b] -> one clip per recording file it touches (a song cut by a file
+    change plays on from the next file)."""
+    out = []
+    for f in sorted(inputs, key=lambda f: f.offset_s):
+        lo, hi = max(a, f.offset_s), min(b, f.offset_s + f.duration_s)
+        if hi - lo > 0.05:
+            out.append(VideoClip(f.path, lo - f.offset_s, hi - f.offset_s, lo))
+    return out
+
+
+def plan_song(rec: SongRecord, inputs: list[InputFile], card: Path | None) -> OutputPlan:
+    clips: list[Clip] = list(video_clips(inputs, *song_span(rec)))
+    if card is not None:
+        clips.append(StillClip(card, CARD_S))
+    return OutputPlan(clips)
+
+
+def clip_len(c: Clip) -> float:
+    return c.end - c.start if isinstance(c, VideoClip) else c.duration
+
+
+def plan_game(recs: list[SongRecord], inputs: list[InputFile], cards: list[Path | None],
+              summary: Path | None, labels: list[str]) -> OutputPlan:
+    clips: list[Clip] = []
+    chapters: list[Chapter] = []
+    t = 0.0
+    for rec, card, label in zip(recs, cards, labels):
+        chapters.append(Chapter(t, label))
+        for c in plan_song(rec, inputs, card).clips:
+            clips.append(c)
+            t += clip_len(c)
+    if summary is not None:
+        chapters.append(Chapter(t, "오늘의 기록"))
+        clips.append(StillClip(summary, SUMMARY_S))
+    return OutputPlan(clips, chapters)
+
+
+def _ts(t: float) -> str:
+    s = int(t)
+    h, m, s = s // 3600, s // 60 % 60, s % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def chapters_text(chapters: list[Chapter]) -> str:
+    """YouTube chapter list (the first chapter must start at 0:00)."""
+    return "\n".join(f"{_ts(c.start)} {c.label}" for c in chapters) + "\n"
+
+
+# ---------------------------------------------------------------- ffmpeg
+
+def find_ffmpeg() -> Path | None:
+    w = shutil.which("ffmpeg")
+    if w:
+        return Path(w)
+    base = os.environ.get("LOCALAPPDATA")
+    if base:
+        pk = Path(base) / "Microsoft" / "WinGet" / "Packages"
+        if pk.exists():
+            for p in sorted(pk.glob("*FFmpeg*/**/bin/ffmpeg.exe"), reverse=True):
+                return p
+    return None
+
+
+def pick_encoder(ffmpeg: Path) -> str:
+    """First hardware H.264 encoder that really works here (a listed encoder may have no
+    device behind it), else libx264."""
+    for enc in ENCODERS:
+        r = subprocess.run([str(ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "color=s=256x256:d=0.2", "-c:v", enc, "-f", "null", "-"],
+                           capture_output=True, timeout=60)
+        if r.returncode == 0:
+            return enc
+    return "libx264"
+
+
+def _blur_chain(src: str, boxes: list[tuple[tuple[int, int, int, int], str | None]],
+                tag: str) -> tuple[list[str], str]:
+    """Filters blurring pixel boxes of stream `src`; each box (x,y,w,h) with an optional
+    enable expression.  -> (filter lines, output label)."""
+    lines, cur = [], src
+    for k, ((x, y, w, h), enable) in enumerate(boxes):
+        sw, sh = max(2, w // 16), max(2, h // 16)
+        base, part, out = f"{tag}b{k}", f"{tag}p{k}", f"{tag}o{k}"
+        lines.append(f"[{cur}]split[{base}][{part}i]")
+        lines.append(f"[{part}i]crop={w}:{h}:{x}:{y},scale={sw}:{sh},scale={w}:{h},"
+                     f"gblur=sigma=6[{part}]")
+        en = f":enable='{enable}'" if enable else ""
+        lines.append(f"[{base}][{part}]overlay={x}:{y}{en}[{out}]")
+        cur = out
+    return lines, cur
+
+
+def face_boxes(tracks: list[FaceTrack], clip: VideoClip, layout: Layout
+               ) -> list[tuple[tuple[int, int, int, int], str]]:
+    """Face intervals overlapping the clip -> pixel boxes enabled in clip-local time."""
+    out = []
+    for tr in tracks:
+        a = max(tr.t0, clip.t_global) - clip.t_global
+        b = min(tr.t1, clip.t_global + clip.end - clip.start) - clip.t_global
+        if b > 0 and a < clip.end - clip.start:
+            px = region_px(BlurRegion(*tr.box), layout, *SIZE)
+            out.append((px, f"between(t,{a:.3f},{b:.3f})"))
+    return out
+
+
+_AUDIO: dict[Path, bool] = {}
+
+
+def has_audio(ffmpeg: Path, path: Path) -> bool:
+    if path not in _AUDIO:
+        r = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(path)], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        _AUDIO[path] = "Audio:" in r.stderr
+    return _AUDIO[path]
+
+
+def ffmpeg_args(ffmpeg: Path, plan: OutputPlan, blur: BlurConfig, layout: Layout,
+                tracks: list[FaceTrack], out: Path, encoder: str,
+                audio: callable = None) -> list[str]:
+    """audio(path) -> whether the recording has sound (default: ask ffmpeg)."""
+    audio = audio or (lambda p: has_audio(ffmpeg, p))
+    args = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y"]
+    graph: list[str] = []
+    labels: list[str] = []
+    fixed = [(region_px(r, layout, *SIZE), None) for r in blur.regions]
+    norm = f"scale={SIZE[0]}:{SIZE[1]},fps={FPS},format=yuv420p,setsar=1"
+    n_in = 0
+    for k, c in enumerate(plan.clips):
+        if isinstance(c, VideoClip):
+            args += ["-ss", f"{c.start:.3f}", "-to", f"{c.end:.3f}", "-i", str(c.path)]
+            vi = n_in
+            n_in += 1
+            graph.append(f"[{vi}:v]{norm}[c{k}v0]")
+            lines, vout = _blur_chain(f"c{k}v0", fixed + face_boxes(tracks, c, layout), f"c{k}")
+            graph += lines
+            graph.append(f"[{vout}]null[v{k}]")
+            if audio(c.path):
+                graph.append(f"[{vi}:a]aresample=48000,aformat=channel_layouts=stereo[a{k}]")
+            else:
+                args += ["-f", "lavfi", "-t", f"{c.end - c.start:.3f}", "-i",
+                         "anullsrc=channel_layout=stereo:sample_rate=48000"]
+                graph.append(f"[{n_in}:a]anull[a{k}]")
+                n_in += 1
+        else:
+            args += ["-loop", "1", "-framerate", str(FPS), "-t", f"{c.duration:.3f}",
+                     "-i", str(c.png)]
+            vi = n_in
+            n_in += 1
+            args += ["-f", "lavfi", "-t", f"{c.duration:.3f}", "-i",
+                     "anullsrc=channel_layout=stereo:sample_rate=48000"]
+            ai = n_in
+            n_in += 1
+            graph.append(f"[{vi}:v]{norm}[v{k}]")
+            graph.append(f"[{ai}:a]anull[a{k}]")
+        labels.append(f"[v{k}][a{k}]")
+    graph.append(f"{''.join(labels)}concat=n={len(plan.clips)}:v=1:a=1[vout][aout]")
+    args += ["-filter_complex", ";".join(graph), "-map", "[vout]", "-map", "[aout]",
+             "-c:v", encoder, *QUALITY.get(encoder, []), "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
+    return args
+
+
+def run_ffmpeg(args: list[str]) -> None:
+    r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        tail = "\n".join(r.stderr.strip().splitlines()[-5:])
+        raise RuntimeError(f"FFmpeg 실패 (코드 {r.returncode}):\n{tail}")
+
+
+def safe_name(s: str, limit: int = 60) -> str:
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", s).strip(" .")
+    return s[:limit] or "untitled"
