@@ -3,23 +3,20 @@
 maimai DX 플레이 녹화를 넣으면 곡마다 기록(곡명, 보면, 달성률, 랭크, 판정, 이전 최고 등)을 읽고,
 카메라에 나온 얼굴을 블러 처리한 영상과 결과 카드를 만들어 주는 Windows 프로그램입니다.
 
-## 설치
+## 설치와 실행
 
-필요한 것:
+Windows 10/11에서 씁니다.
 
-- Windows 10/11
-- Python 3.10 이상
-- FFmpeg: `winget install Gyan.FFmpeg`
+1. 이 저장소를 내려받습니다. GitHub의 **Code → Download ZIP**으로 받아 압축을 풀어도 됩니다.
+2. **`start.bat`**을 더블클릭합니다.
+   - 처음 실행할 때는 설치를 먼저 합니다. Python 3.10 이상이나 FFmpeg가 없으면 설치할지 묻습니다.
+   - 설치가 끝나면 프로그램 창이 열립니다.
+   - 다음부터는 `start.bat`을 누르면 바로 창이 열립니다.
+3. 업데이트를 받은 뒤 문제가 생기면 **`setup.bat`**을 한 번 실행해 다시 설치합니다.
 
-```
-pip install -e .[gui]
-```
+> Python을 새로 설치했다면 안내대로 창을 닫고 `start.bat`을 다시 실행하세요.
 
-## 실행
-
-```
-mai-blur gui
-```
+## 사용 순서
 
 창 위쪽의 **1 녹화 → 2 확인 → 3 블러 → 4 내보내기** 순서로 진행합니다.
 
@@ -83,7 +80,8 @@ mai-blur gui
 
 ## 명령어로 쓰기 (선택)
 
-GUI와 같은 일을 명령어로도 할 수 있습니다.
+GUI와 같은 일을 명령어로도 할 수 있습니다. `setup.bat`이 만든 `.venv`를 켠 뒤
+(`.venv\Scripts\activate`) 실행합니다.
 
 ```
 mai-blur analyze <녹화 파일 또는 폴더>... [--layout 이름] [--out 경로] [--no-prompt]
