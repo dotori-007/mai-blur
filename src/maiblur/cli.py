@@ -6,6 +6,9 @@ not given - every doubtful field is asked one by one (Enter keeps the read value
 "틀린 값이 있으면 수정하시겠어요? [y/N]" offers to change any field of any song.  Values
 still doubtful are marked "?" in the table and listed in the JSON's "doubtful".  The JSON is
 saved before the prompts and again after them (also on Ctrl-C); it may be edited by hand.
+
+``python -m maiblur render analysis.json [--mode song|game|both] [--preset 이름]
+[--edit-blur] [--out 폴더] [--force]`` makes the blurred videos (see export.py).
 """
 from __future__ import annotations
 
@@ -294,6 +297,101 @@ def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
     return 0
 
 
+DEFAULT_PRESET = "기본"
+
+
+def _blur_config(args, a, layout, detector, out: TextIO):
+    """--preset, else the saved default, else face suggestions; --edit-blur (or no preset
+    yet) opens the region window.  None = the user cancelled."""
+    from . import blur, blur_editor, export
+    name = args.preset or DEFAULT_PRESET
+    have = name in blur.list_presets()
+    if args.preset and not have:
+        raise ValueError(f"블러 프리셋 '{name}'이(가) 없습니다 "
+                         f"(있는 것: {', '.join(blur.list_presets()) or '없음'})")
+    if have:
+        cfg = blur.load_preset(name)
+        if not args.edit_blur:
+            return cfg
+    else:
+        regions = []
+        if detector is not None:
+            out.write("처음 사용: 카메라 화면에서 얼굴 위치를 찾아 블러 영역을 제안합니다.\n")
+            regions = export.suggest(a, detector, layout, _say(out))
+        cfg = blur.BlurConfig(regions)
+    frames = export.editor_frames(a)
+    if not frames:
+        raise ValueError("블러 영역을 정할 플레이 화면을 녹화에서 읽지 못했습니다")
+    out.write("블러 영역 창: 드래그로 추가/이동, Delete 삭제, f 얼굴 자동 블러 켜기/끄기, "
+              "Enter 저장, Esc 취소\n")
+    cfg = blur_editor.run_editor(frames, layout, cfg, f"블러 영역 - {name}")
+    if cfg is not None:
+        out.write(f"블러 프리셋 저장: {blur.save_preset(name, cfg)}\n")
+    return cfg
+
+
+def _say(out: TextIO) -> Callable[[str], None]:
+    line = _Line(out)
+    return lambda s: line.show(s, final=not s.startswith("얼굴 찾는 중"))
+
+
+def _render_cmd(args, out: TextIO) -> int:
+    from . import export, render
+    from .analyze import AnalysisFormatError, load_analysis
+    from .faces import FaceDetector, model_path
+    ffmpeg = render.find_ffmpeg()
+    if ffmpeg is None:
+        out.write("오류: FFmpeg가 없습니다. 'winget install Gyan.FFmpeg'로 설치한 뒤 "
+                  "다시 실행하세요.\n")
+        return 2
+    try:
+        a = load_analysis(Path(args.analysis))
+        layout = load_layout(args.layout)
+    except (OSError, ValueError, KeyError, TypeError, AnalysisFormatError) as e:
+        out.write(f"오류: {e}\n")
+        return 2
+    if not a.games:
+        out.write("내보낼 곡이 없습니다.\n")
+        return 1
+    missing = [str(f.path) for f in a.inputs if not Path(f.path).exists()]
+    if missing:
+        out.write("오류: 녹화 파일이 없습니다: " + ", ".join(missing) + "\n")
+        return 2
+    doubt = export.doubtful_records(a)
+    if doubt and not args.force:
+        out.write(f"확실하지 않은 값이 남은 곡이 {len(doubt)}개 있습니다. "
+                  f"'mai-blur analyze'로 확인하거나 JSON을 고친 뒤 다시 실행하세요 "
+                  f"(그대로 내보내려면 --force).\n")
+        for gi, r in doubt:
+            out.write(f"  게임 {gi}: {export.song_label(r)} - "
+                      f"{', '.join(FIELD_LABELS.get(f, f) for f in _sorted_fields(r.doubtful))}\n")
+        return 1
+    model = model_path()
+    detector = FaceDetector(model) if model is not None else None
+    if detector is None:
+        out.write("얼굴 인식 모델을 받지 못해 고정 블러 영역만 씁니다.\n")
+    try:
+        cfg = _blur_config(args, a, layout, detector, out)
+        if cfg is None:
+            out.write("블러 영역을 저장하지 않아 내보내기를 취소했습니다.\n")
+            return 1
+        if not cfg.regions and not cfg.faces:
+            out.write("주의: 블러 영역이 없고 얼굴 자동 블러도 꺼져 있습니다.\n")
+        t0 = time.perf_counter()
+        files = export.export(a, layout, cfg, Path(args.out), args.mode, ffmpeg,
+                              detector if cfg.faces else None, _say(out))
+    except KeyboardInterrupt:
+        out.write("\n중단했습니다.\n")
+        return 130
+    except (ValueError, OSError, RuntimeError, cv2.error) as e:
+        out.write(f"\n오류: {e}\n")
+        return 1
+    out.write(f"\n완료 ({time.perf_counter() - t0:.0f}초)\n")
+    for f in files:
+        out.write(f"  {f}\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="maiblur", description="maimai 플레이 녹화 분석")
     sub = p.add_subparsers(dest="command", required=True)
@@ -304,6 +402,16 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument("--no-prompt", action="store_true",
                     help="확실하지 않은 값을 묻지 않고 '?'로 표시만 함")
     an.add_argument("--refresh-songs", action="store_true", help="곡 목록을 새로 받기")
+    rn = sub.add_parser("render", help="분석 결과로 블러 처리한 곡별/게임별 영상 만들기")
+    rn.add_argument("analysis", help="analyze가 만든 JSON")
+    rn.add_argument("--mode", choices=("song", "game", "both"), default="both",
+                    help="song: 곡마다 한 파일, game: 게임마다 한 파일 (기본 both)")
+    rn.add_argument("--preset", help=f"블러 프리셋 이름 (기본 '{DEFAULT_PRESET}')")
+    rn.add_argument("--edit-blur", action="store_true", help="블러 영역 창을 다시 열기")
+    rn.add_argument("--out", default="output", help="영상 저장 폴더 (기본 output)")
+    rn.add_argument("--layout", default="woorigame2", help="화면 구성 (기본 woorigame2)")
+    rn.add_argument("--force", action="store_true",
+                    help="확실하지 않은 값이 있어도 내보내기")
     return p
 
 
@@ -314,6 +422,8 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None,
     args = build_parser().parse_args(argv)
     if args.command == "analyze":
         return _analyze_cmd(args, stdin, stdout)
+    if args.command == "render":
+        return _render_cmd(args, stdout)
     return 2
 
 

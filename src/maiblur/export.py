@@ -1,0 +1,180 @@
+"""Export: analysis + recordings -> blurred per-song / per-game videos with cards.
+
+Ties together faces.py (where faces are), cards.py (card images), render.py (FFmpeg).
+"""
+from __future__ import annotations
+
+import tempfile
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import cards, render
+from .analyze import Analysis, FrameSource, track_of
+from .blur import BlurConfig, BlurRegion, apply_regions, blur_box, region_px
+from .faces import (PAD, Box, FaceDetector, FaceTrack, outside, pad_box, suggest_regions,
+                    track_boxes)
+from .layout import Layout, crop
+from .records import SongRecord
+
+FACE_FPS = 4.0        # detector rate during songs (a face shows for well over 1/4 s)
+SUGGEST_FPS = 1.0     # detector rate when looking for where faces usually are
+MODES = ("song", "game", "both")
+
+Progress = Callable[[str], None]
+
+
+def doubtful_records(a: Analysis) -> list[tuple[int, SongRecord]]:
+    return [(gi, r) for gi, g in enumerate(a.games, 1) for r in g if r.doubtful]
+
+
+def song_label(rec: SongRecord) -> str:
+    t = track_of(rec)
+    chart, _ = cards.chart_text(rec)
+    head = f"TRACK {t} " if t is not None else ""
+    return f"{head}{rec.title or '곡명 미상'}" + (f" ({chart})" if chart else "")
+
+
+def scan_spans(inputs, spans: list[tuple[float, float]], detector: FaceDetector,
+               layout: Layout, fps: float, progress: Progress | None = None
+               ) -> list[tuple[float, list[Box]]]:
+    """Detect faces on the camera panel through global spans at `fps` (sequential decode:
+    much faster than seeking every sample)."""
+    out: list[tuple[float, list[Box]]] = []
+    for k, (a, b) in enumerate(spans):
+        for clip in render.video_clips(inputs, a, b):
+            cap = cv2.VideoCapture(str(clip.path))
+            try:
+                src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                step = max(1, round(src_fps / fps))
+                cap.set(cv2.CAP_PROP_POS_MSEC, clip.start * 1000)
+                n = int((clip.end - clip.start) * src_fps)
+                for i in range(n):
+                    if i % step:
+                        if not cap.grab():
+                            break
+                        continue
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    boxes = detector.detect(crop(frame, layout.camera))
+                    if boxes:
+                        out.append((clip.t_global + i / src_fps, boxes))
+            finally:
+                cap.release()
+        if progress:
+            progress(f"얼굴 찾는 중 {k + 1}/{len(spans)}")
+    return out
+
+
+def song_spans(a: Analysis) -> list[tuple[float, float]]:
+    return [render.song_span(r) for g in a.games for r in g]
+
+
+def suggest(a: Analysis, detector: FaceDetector, layout: Layout,
+            progress: Progress | None = None) -> list[BlurRegion]:
+    return suggest_regions(scan_spans(a.inputs, song_spans(a), detector, layout, SUGGEST_FPS,
+                                      progress))
+
+
+def editor_frames(a: Analysis, n: int = 8) -> list[np.ndarray]:
+    """A few frames spread evenly over the play parts, for the blur-region editor."""
+    plays = [(r.segment.play_start, r.segment.result_start or r.segment.play_start + 60)
+             for g in a.games for r in g]
+    total = sum(e - s for s, e in plays)
+    if total <= 0:
+        return []
+    times = []
+    for k in range(n):
+        left = (k + 0.5) / n * total
+        for s, e in plays:
+            if left <= e - s:
+                times.append(s + left)
+                break
+            left -= e - s
+    src = FrameSource(a.inputs)
+    try:
+        return [f for _, f in src.frames(times)]
+    finally:
+        src.close()
+
+
+def _card_background(frame: np.ndarray, blur: BlurConfig, layout: Layout,
+                     detector: FaceDetector | None) -> np.ndarray:
+    """Result frame for the card backdrop with the same face protection as the video."""
+    bg = apply_regions(frame, blur, layout)
+    if detector is not None and blur.faces:
+        H, W = bg.shape[:2]
+        for b in detector.detect(crop(frame, layout.camera)):
+            if outside(b, blur.regions):
+                blur_box(bg, region_px(BlurRegion(*pad_box(b, PAD)).clamped(), layout, W, H))
+    return bg
+
+
+def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: str,
+           ffmpeg: Path, detector: FaceDetector | None = None,
+           progress: Progress | None = None) -> list[Path]:
+    """Write the videos (and chapter files) into out_dir; returns the files written."""
+    if mode not in MODES:
+        raise ValueError(f"내보내기 방식은 {', '.join(MODES)} 중 하나입니다: {mode!r}")
+    say = progress or (lambda s: None)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    encoder = render.pick_encoder(ffmpeg)
+    say(f"인코더: {encoder}")
+    tracks: list[FaceTrack] = []
+    if detector is not None and blur.faces:
+        dets = scan_spans(a.inputs, song_spans(a), detector, layout, FACE_FPS, say)
+        tracks = [t for t in track_boxes(dets) if outside(t.box, blur.regions)]
+        say(f"영역 밖 얼굴 구간 {len(tracks)}개")
+    written: list[Path] = []
+    src = FrameSource(a.inputs)
+    with tempfile.TemporaryDirectory(prefix="maiblur-export-") as tmp:
+        tmpd = Path(tmp)
+        for gi, game in enumerate(a.games, 1):
+            card_pngs: list[Path | None] = []
+            arts: list[str | None] = []
+            last_bg = None
+            for si, rec in enumerate(game):
+                say(f"게임 {gi} 카드 {si + 1}/{len(game)}")
+                t_bg = (rec.segment.result_times or [rec.segment.result_start])[-1]
+                frame = src.get(t_bg)
+                bg_uri = None
+                if frame is not None:
+                    last_bg = _card_background(frame, blur, layout, detector)
+                    bg_uri = cards.write_image(last_bg, tmpd / f"g{gi}_{si}_bg.png")
+                art = cards.write_image(cards.art_of(rec), tmpd / f"g{gi}_{si}_art.png")
+                arts.append(art)
+                png = cards.render_png(cards.card_html(rec, bg_uri, art),
+                                       tmpd / f"g{gi}_{si}_card.png")
+                card_pngs.append(png)
+            stamp = a.wall(render.song_span(game[0])[0]) or datetime.now()
+            base = stamp.strftime("%Y%m%d_%H%M")
+            if mode in ("song", "both"):
+                for si, rec in enumerate(game):
+                    name = render.safe_name(f"{base}_G{gi}_T{track_of(rec) or si + 1}_"
+                                            f"{rec.title or '곡명미상'}")
+                    out = out_dir / f"{name}.mp4"
+                    say(f"곡 영상 {out.name}")
+                    plan = render.plan_song(rec, a.inputs, card_pngs[si])
+                    render.run_ffmpeg(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks,
+                                                         out, encoder))
+                    written.append(out)
+            if mode in ("game", "both"):
+                bg_uri = cards.write_image(last_bg, tmpd / f"g{gi}_sum_bg.png")
+                when = stamp.strftime("%Y년 %m월 %d일 %H:%M")
+                summary = cards.render_png(cards.summary_html(game, when, bg_uri, arts),
+                                           tmpd / f"g{gi}_summary.png")
+                plan = render.plan_game(game, a.inputs, card_pngs, summary,
+                                        [song_label(r) for r in game])
+                out = out_dir / f"{base}_G{gi}_game.mp4"
+                say(f"게임 영상 {out.name}")
+                render.run_ffmpeg(render.ffmpeg_args(ffmpeg, plan, blur, layout, tracks, out,
+                                                     encoder))
+                chap = out.with_name(out.stem + "_chapters.txt")
+                chap.write_text(render.chapters_text(plan.chapters), encoding="utf-8")
+                written += [out, chap]
+    src.close()
+    return written
