@@ -204,10 +204,14 @@ def _identify(songdb: SongDB | None, jacket: np.ndarray | None, intro: IntroInfo
     return m.song.id, m.song.title, m.confidence, m.needs_confirmation, alts, songdb.cover(m.song)
 
 
+TRACK_READS_AGREE = 2  # sub-monitor reads that must agree before a play run gets a track
+
+
 def _tag_play_tracks(src: FrameSource, samples: list[Sample], layout: Layout) -> None:
     """Sub-monitor track number into the samples of every PLAY run (smoothed kinds, split at
-    recording gaps): the middle frame, then a quarter and three quarters in, until one reads
-    (readers.read_sub_track only returns sure reads)."""
+    recording gaps).  A run is tagged only when two reads agree (middle, quarters, eighths
+    are tried in turn): a play track that disagrees with the song's splits it, so a single
+    misread must not count (readers.read_sub_track only returns sure reads)."""
     kinds = [s.kind for s in smooth(samples)]
     i = 0
     while i < len(samples):
@@ -219,11 +223,15 @@ def _tag_play_tracks(src: FrameSource, samples: list[Sample], layout: Layout) ->
                and samples[j].t - samples[j - 1].t <= MAX_GAP):
             j += 1
         n = j - i
-        for k in dict.fromkeys((n // 2, n // 4, 3 * n // 4)):
+        seen: dict[int, int] = {}
+        for k in dict.fromkeys((n // 2, n // 4, 3 * n // 4, n // 8, 7 * n // 8)):
             got = None
             for _, img in src.frames([samples[i + k].t]):
                 got = readers.read_sub_track(img, layout)
-            if got is not None:
+            if got is None:
+                continue
+            seen[got[0]] = seen.get(got[0], 0) + 1
+            if seen[got[0]] >= TRACK_READS_AGREE:
                 for s in samples[i:j]:
                     s.track = got[0]
                 break
@@ -559,10 +567,35 @@ def _set_song(rec: SongRecord, song_id: str | None, title: str, songdb) -> None:
     rec.song_id, rec.title = song_id, title
 
 
+def _rematch(rec: SongRecord, songdb) -> None:
+    """Chart fields changed: match the intro jacket again with the corrected values.  A
+    confident new match replaces the song (and its art); otherwise only the candidate list is
+    refreshed.  A title the user typed by hand (no song id) is left alone."""
+    i = rec.intro
+    if songdb is None or i is None or i.jacket is None or (rec.song_id is None and rec.title):
+        return
+    sid, title, _, confirm, alts, cover = _identify(songdb, i.jacket, i)
+    if alts:
+        rec.alternatives = alts
+    if sid is not None and not confirm and sid != rec.song_id:
+        rec.song_id, rec.title, rec.cover = sid, title, cover
+
+
 def set_field(rec: SongRecord, name: str, raw: str, songdb: SongDB | None = None) -> None:
     """Validate and apply a typed value (ValueError with a Korean message when invalid).
     Does not touch `doubtful` / `edited`.  `songdb` supplies the cover of a newly chosen
-    song."""
+    song, and re-identifies the song when difficulty, chart type or level change."""
+    i, r = rec.intro, rec.result
+    if name in ("difficulty", "chart_type", "level") and i is not None:
+        before = (i.difficulty, i.chart_type, i.level)
+        _set_field(rec, name, raw, songdb)
+        if (i.difficulty, i.chart_type, i.level) != before:
+            _rematch(rec, songdb)
+        return
+    _set_field(rec, name, raw, songdb)
+
+
+def _set_field(rec: SongRecord, name: str, raw: str, songdb) -> None:
     i, r = rec.intro, rec.result
     raw = raw.strip()
     if name in INTRO_FIELDS and i is None:
