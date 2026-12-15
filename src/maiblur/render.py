@@ -146,31 +146,53 @@ def pick_encoder(ffmpeg: Path) -> str:
 def _blur_chain(src: str, boxes: list[tuple[tuple[int, int, int, int], str | None]],
                 tag: str) -> tuple[list[str], str]:
     """Filters blurring pixel boxes of stream `src`; each box (x,y,w,h) with an optional
-    enable expression.  -> (filter lines, output label)."""
-    lines, cur = [], src
+    enable expression.  -> (filter lines, output label).
+
+    The frame is blurred ONCE and each box is a crop of that copy laid over the original
+    (a split per box nests frame queues and FFmpeg stalls beyond ~15 boxes)."""
+    if not boxes:
+        return [], src
+    W, H = SIZE
+    n = len(boxes)
+    lines = [f"[{src}]split[{tag}base][{tag}bi]",
+             f"[{tag}bi]scale={W // 16}:{H // 16},scale={W}:{H},gblur=sigma=6"
+             + (f",split={n}" if n > 1 else "") + "".join(f"[{tag}bl{k}]" for k in range(n))]
+    cur = f"{tag}base"
     for k, ((x, y, w, h), enable) in enumerate(boxes):
-        sw, sh = max(2, w // 16), max(2, h // 16)
-        base, part, out = f"{tag}b{k}", f"{tag}p{k}", f"{tag}o{k}"
-        lines.append(f"[{cur}]split[{base}][{part}i]")
-        lines.append(f"[{part}i]crop={w}:{h}:{x}:{y},scale={sw}:{sh},scale={w}:{h},"
-                     f"gblur=sigma=6[{part}]")
+        out = f"{tag}o{k}"
+        lines.append(f"[{tag}bl{k}]crop={w}:{h}:{x}:{y}[{tag}p{k}]")
         en = f":enable='{enable}'" if enable else ""
-        lines.append(f"[{base}][{part}]overlay={x}:{y}{en}[{out}]")
+        lines.append(f"[{cur}][{tag}p{k}]overlay={x}:{y}{en}[{out}]")
         cur = out
     return lines, cur
 
 
 def face_boxes(tracks: list[FaceTrack], clip: VideoClip, layout: Layout
                ) -> list[tuple[tuple[int, int, int, int], str]]:
-    """Face intervals overlapping the clip -> pixel boxes enabled in clip-local time."""
-    out = []
+    """Face intervals overlapping the clip -> pixel boxes enabled in clip-local time.
+    Overlapping boxes are merged into their union (enabled when any of them is), so a face
+    that keeps coming back to the same place costs one overlay, not one per interval."""
+    groups: list[tuple[list[int], list[str]]] = []          # [x0,y0,x1,y1], intervals
     for tr in tracks:
         a = max(tr.t0, clip.t_global) - clip.t_global
         b = min(tr.t1, clip.t_global + clip.end - clip.start) - clip.t_global
         if b > 0 and a < clip.end - clip.start:
-            px = region_px(BlurRegion(*tr.box), layout, *SIZE)
-            out.append((px, f"between(t,{a:.3f},{b:.3f})"))
-    return out
+            x, y, w, h = region_px(BlurRegion(*tr.box), layout, *SIZE)
+            box, ivs = [x, y, x + w, y + h], [f"between(t,{a:.3f},{b:.3f})"]
+            merged = True
+            while merged:
+                merged = False
+                for g in groups:
+                    gb = g[0]
+                    if box[0] < gb[2] and gb[0] < box[2] and box[1] < gb[3] and gb[1] < box[3]:
+                        box = [min(box[0], gb[0]), min(box[1], gb[1]),
+                               max(box[2], gb[2]), max(box[3], gb[3])]
+                        ivs = g[1] + ivs
+                        groups.remove(g)
+                        merged = True
+                        break
+            groups.append((box, ivs))
+    return [((b[0], b[1], b[2] - b[0], b[3] - b[1]), "+".join(ivs)) for b, ivs in groups]
 
 
 _AUDIO: dict[Path, bool] = {}
