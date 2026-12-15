@@ -1,0 +1,294 @@
+"""GUI state and actions, independent of the window toolkit (tested directly).
+
+Every public method returns plain JSON-able data for the web page.  Long work (analysis,
+face suggestions, export) runs on a worker thread; the page polls `job()`.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import threading
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+
+from .. import blur, cards, export, render
+from ..analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, editable_fields,
+                       field_value, free_path, is_pristine, load_analysis, save_analysis,
+                       set_field, track_of)
+from ..faces import FaceDetector, model_path
+from ..inputs import discover_inputs
+from ..layout import Layout, crop, load_layout
+
+VIDEO_EXT = (".mp4", ".mkv", ".mov")
+DEFAULT_PRESET = "기본"
+
+
+@dataclass
+class Job:
+    kind: str = ""
+    text: str = ""
+    frac: float | None = None          # None = indeterminate
+    running: bool = False
+    error: str | None = None
+    result: object = None
+    started: float = field(default_factory=time.monotonic)
+
+    def view(self) -> dict:
+        return {"kind": self.kind, "text": self.text, "frac": self.frac,
+                "running": self.running, "error": self.error, "result": self.result,
+                "elapsed": round(time.monotonic() - self.started)}
+
+
+def _fmt(s: float) -> str:
+    return f"{int(s) // 60}:{int(s) % 60:02d}"
+
+
+def _jpeg_uri(img, quality: int = 85) -> str:
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
+
+
+class Session:
+    def __init__(self, layout: str = "woorigame2", songdb_loader=None):
+        self.layout: Layout = load_layout(layout)
+        self.a: Analysis | None = None
+        self.path: Path | None = None
+        self.songdb = None
+        self._songdb_loader = songdb_loader
+        self.job_ = Job()
+        self._lock = threading.Lock()
+        self._detector: FaceDetector | None | bool = False      # False = not tried yet
+
+    # ------------------------------------------------------------------ jobs
+    def job(self) -> dict:
+        return self.job_.view()
+
+    def _run(self, kind: str, fn) -> dict:
+        with self._lock:
+            if self.job_.running:
+                return {"ok": False, "error": "다른 작업이 진행 중입니다."}
+            self.job_ = Job(kind=kind, text="준비 중…", running=True)
+        job = self.job_
+
+        def work():
+            try:
+                job.result = fn(job)
+            except Exception as e:                       # shown on the page, never lost
+                job.error = f"{e}" or type(e).__name__
+                traceback.print_exc()
+            finally:
+                job.running = False
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
+
+    def detector(self) -> FaceDetector | None:
+        if self._detector is False:
+            m = model_path()
+            self._detector = FaceDetector(m) if m is not None else None
+        return self._detector
+
+    # ------------------------------------------------------------------ inputs
+    @staticmethod
+    def describe_inputs(paths: list[str]) -> dict:
+        try:
+            files = discover_inputs([Path(p) for p in paths])
+        except (ValueError, OSError) as e:
+            return {"ok": False, "error": f"입력 파일을 열 수 없습니다 - {e}", "files": []}
+        return {"ok": True, "files": [{"name": f.path.name, "path": str(f.path),
+                                       "start": f.start.strftime("%Y-%m-%d %H:%M"),
+                                       "duration": _fmt(f.duration_s)} for f in files],
+                "total": _fmt(sum(f.duration_s for f in files))}
+
+    def start_analyze(self, paths: list[str]) -> dict:
+        ps = [Path(p) for p in paths]
+        if not ps:
+            return {"ok": False, "error": "녹화 파일을 먼저 넣어 주세요."}
+
+        def fn(job: Job):
+            if self.songdb is None and self._songdb_loader is not None:
+                job.text = "곡 목록 준비 중…"
+                self.songdb = self._songdb_loader(lambda d, n: self._covers(job, d, n))
+
+            def cb(stage: str, done: float, total: float) -> None:
+                job.frac = (0.0 if stage == "classify" else 0.7) + \
+                    (0.7 if stage == "classify" else 0.15) * (done / total if total else 1)
+                if stage == "result":
+                    job.frac = 0.85 + 0.15 * (done / total if total else 1)
+                job.text = (f"화면 판별 {_fmt(done)} / {_fmt(total)}" if stage == "classify"
+                            else ("곡 시작 화면 읽기" if stage == "intro" else "결과 화면 읽기")
+                            + f" {int(done)}/{int(total)}")
+            a = analyze(ps, self.layout, self.songdb, progress=cb)
+            first = ps[0] if ps[0].is_dir() else ps[0].parent
+            out = first / "analysis.json"
+            if out.exists() and not is_pristine(out):
+                out = free_path(out)
+            save_analysis(a, out)
+            self.a, self.path = a, out
+            job.frac, job.text = 1.0, "분석 완료"
+            return self.summary()
+        return self._run("analyze", fn)
+
+    @staticmethod
+    def _covers(job: Job, done: int, n: int) -> None:
+        job.text, job.frac = f"처음 실행: 앨범 아트 받는 중 {done}/{n}", done / n if n else None
+
+    def open_analysis(self, path: str) -> dict:
+        try:
+            self.a, self.path = load_analysis(Path(path)), Path(path)
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": str(e)}
+        missing = [f.path.name for f in self.a.inputs if not Path(f.path).exists()]
+        out = self.summary()
+        out["missing"] = missing
+        return out
+
+    # ------------------------------------------------------------------ review
+    def summary(self) -> dict:
+        a = self.a
+        if a is None:
+            return {"ok": False, "error": "분석 결과가 없습니다."}
+        songs = [r for g in a.games for r in g]
+        play = sum(render.song_span(r)[1] - render.song_span(r)[0] for r in songs)
+        return {"ok": True, "path": str(self.path), "games": len(a.games), "songs": len(songs),
+                "doubtful": sum(len(r.doubtful) for r in songs),
+                "doubtful_songs": sum(1 for r in songs if r.doubtful),
+                "skipped": len(a.skipped), "minutes": round(play / 60)}
+
+    def _rec_view(self, gi: int, si: int) -> dict:
+        r = self.a.games[gi][si]
+        chart, colour = cards.chart_text(r)
+        res = r.result
+        return {"gi": gi, "si": si, "track": track_of(r), "title": r.title or "곡명 미상",
+                "chart": chart, "colour": colour,
+                "achievement": None if res is None else f"{res.achievement:.4f}%",
+                "rank": None if res is None or res.rank is None else str(res.rank),
+                "when": (self.a.wall(render.song_span(r)[0]).strftime("%H:%M")
+                         if self.a.wall(0) else ""),
+                "doubtful": [{"name": f, "label": FIELD_LABELS.get(f, f),
+                              "value": field_value(r, f)} for f in _sorted_fields(r.doubtful)],
+                "fields": [{"name": f, "label": FIELD_LABELS.get(f, f)}
+                           for f in editable_fields(r)]}
+
+    def records(self) -> list[dict]:
+        if self.a is None:
+            return []
+        return [{"game": gi + 1, "when": (self.a.wall(render.song_span(g[0])[0]).strftime(
+                    "%Y-%m-%d %H:%M") if g and self.a.wall(0) else ""),
+                 "songs": [self._rec_view(gi, si) for si in range(len(g))]}
+                for gi, g in enumerate(self.a.games)]
+
+    def get_value(self, gi: int, si: int, name: str) -> str:
+        return field_value(self.a.games[gi][si], name)
+
+    def set_value(self, gi: int, si: int, name: str, raw: str) -> dict:
+        r = self.a.games[gi][si]
+        if raw.strip() != field_value(r, name):
+            try:
+                set_field(r, name, raw, self.songdb)
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+        return self._confirmed(gi, si, name)
+
+    def keep_value(self, gi: int, si: int, name: str) -> dict:
+        """The read value is right: just clear the doubt."""
+        return self._confirmed(gi, si, name)
+
+    def _confirmed(self, gi: int, si: int, name: str) -> dict:
+        """Like the terminal review: a field the user has looked at is no longer doubtful."""
+        r = self.a.games[gi][si]
+        r.doubtful.discard(name)
+        r.edited = True
+        save_analysis(self.a, self.path)
+        return {"ok": True, "record": self._rec_view(gi, si), "summary": self.summary()}
+
+    # ------------------------------------------------------------------ blur
+    def blur_init(self, n: int = 8) -> dict:
+        if self.a is None:
+            return {"ok": False, "error": "분석 결과가 없습니다."}
+        have = DEFAULT_PRESET in blur.list_presets()
+        cfg = blur.load_preset(DEFAULT_PRESET) if have else blur.BlurConfig([])
+        frames = export.editor_frames(self.a, n)
+        if not frames:
+            return {"ok": False, "error": "녹화에서 플레이 화면을 읽지 못했습니다."}
+        cams = [crop(f, self.layout.camera) for f in frames]
+        h, w = cams[0].shape[:2]
+        return {"ok": True, "have_preset": have, "faces": cfg.faces,
+                "regions": [vars(r) for r in cfg.regions], "aspect": w / h,
+                "frames": [_jpeg_uri(c) for c in cams],
+                "detector": self.detector() is not None}
+
+    def start_suggest(self) -> dict:
+        if self.detector() is None:
+            return {"ok": False, "error": "얼굴 인식 모델을 받지 못했습니다(인터넷 확인)."}
+
+        def fn(job: Job):
+            def say(s):
+                job.text = s
+                if "/" in s:
+                    d, n = s.rsplit(" ", 1)[-1].split("/")
+                    job.frac = int(d) / int(n)
+            regs = export.suggest(self.a, self.detector(), self.layout, say)
+            return [vars(r) for r in regs]
+        return self._run("suggest", fn)
+
+    @staticmethod
+    def blur_save(regions: list[dict], faces: bool) -> dict:
+        try:
+            raw = [blur.BlurRegion(float(r["x"]), float(r["y"]), float(r["w"]), float(r["h"]))
+                   for r in regions]
+        except (KeyError, TypeError, ValueError) as e:
+            return {"ok": False, "error": f"영역 값이 잘못되었습니다: {e}"}
+        regs = [r.clamped() for r in raw if r.w > 0.01 and r.h > 0.01]     # stray clicks
+        if not regs:
+            return {"ok": False, "error": "블러 영역을 하나 이상 그려 주세요. 얼굴 자동 인식만으로는 "
+                                          "옆얼굴·안경을 놓칩니다."}
+        path = blur.save_preset(DEFAULT_PRESET, blur.BlurConfig(regs, bool(faces)))
+        return {"ok": True, "path": str(path), "count": len(regs)}
+
+    # ------------------------------------------------------------------ export
+    def export_info(self) -> dict:
+        ff = render.find_ffmpeg()
+        out = (self.path.parent / "output") if self.path else None
+        return {"ffmpeg": None if ff is None else str(ff), "out": str(out) if out else "",
+                "preset": DEFAULT_PRESET in blur.list_presets(),
+                "doubtful": self.summary().get("doubtful", 0)}
+
+    def start_export(self, mode: str, out_dir: str) -> dict:
+        ff = render.find_ffmpeg()
+        if ff is None:
+            return {"ok": False, "error": "FFmpeg가 없습니다. 'winget install Gyan.FFmpeg'로 "
+                                          "설치한 뒤 다시 시도하세요."}
+        if DEFAULT_PRESET not in blur.list_presets():
+            return {"ok": False, "error": "블러 영역을 먼저 저장해 주세요."}
+        cfg = blur.load_preset(DEFAULT_PRESET)
+        det = self.detector() if cfg.faces else None
+        if not cfg.regions and det is None:
+            return {"ok": False, "error": "블러 영역이 없어 얼굴이 그대로 나옵니다."}
+        n_songs = sum(len(g) for g in self.a.games)
+        n_units = n_songs + (n_songs if mode in ("song", "both") else 0) + \
+            (len(self.a.games) if mode in ("game", "both") else 0)
+
+        def fn(job: Job):
+            done = [0]
+
+            def say(s: str):
+                job.text = s
+                if s.startswith(("곡 영상", "게임 영상")) or " 카드 " in s:
+                    done[0] += 1
+                    job.frac = min(0.99, done[0] / n_units)
+            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, det, say)
+            job.frac, job.text = 1.0, "완료"
+            return [{"name": f.name, "path": str(f), "size": f.stat().st_size} for f in files]
+        return self._run("export", fn)
+
+    @staticmethod
+    def open_path(path: str) -> dict:
+        p = Path(path)
+        if not p.exists():
+            return {"ok": False, "error": f"없는 경로입니다: {path}"}
+        os.startfile(str(p))                                       # noqa: S606 (local file)
+        return {"ok": True}

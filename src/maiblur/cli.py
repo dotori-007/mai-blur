@@ -408,6 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument("--no-prompt", action="store_true",
                     help="확실하지 않은 값을 묻지 않고 '?'로 표시만 함")
     an.add_argument("--refresh-songs", action="store_true", help="곡 목록을 새로 받기")
+    sub.add_parser("gui", help="창 프로그램 열기 (pip install -e .[gui])")
     rn = sub.add_parser("render", help="분석 결과로 블러 처리한 곡별/게임별 영상 만들기")
     rn.add_argument("analysis", help="analyze가 만든 JSON")
     rn.add_argument("--mode", choices=("song", "game", "both"), default="both",
@@ -430,6 +431,9 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None,
         return _analyze_cmd(args, stdin, stdout)
     if args.command == "render":
         return _render_cmd(args, stdout)
+    if args.command == "gui":
+        from .gui.app import main as gui_main
+        return gui_main()
     return 2
 
 

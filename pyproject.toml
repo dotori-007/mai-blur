@@ -13,15 +13,20 @@ dependencies = ["opencv-python-headless>=5.1,<6", "numpy>=2,<3", "requests>=2.31
 [project.scripts]
 mai-blur = "maiblur.cli:entry"
 
+[project.gui-scripts]
+mai-blur-gui = "maiblur.gui.app:entry"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+gui = ["pywebview>=6"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 maiblur = ["layouts/*.json", "assets/glyphs/*/*.png", "assets/glyphs/*/calib.json",
-           "assets/ranks/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
+           "assets/ranks/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt",
+           "gui/web/*.html", "gui/web/*.css", "gui/web/*.js", "gui/web/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

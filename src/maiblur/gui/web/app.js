@@ -1,0 +1,437 @@
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const api = () => window.pywebview.api;
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+const S = { paths: [], view: "rec", reached: { rec: true }, mode: "both", outDir: "" };
+
+function toast(msg, ms = 3200) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("on");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove("on"), ms);
+}
+
+// ------------------------------------------------------------------ steps
+function go(view) {
+  S.view = view;
+  S.reached[view] = true;
+  $$(".view").forEach((v) => v.classList.toggle("on", v.id === "v-" + view));
+  const order = ["rec", "review", "blur", "export"];
+  $$(".step").forEach((b) => {
+    const v = b.dataset.go;
+    b.disabled = !S.reached[v];
+    b.classList.toggle("done", S.reached[v] && order.indexOf(v) < order.indexOf(view));
+    if (v === view) b.setAttribute("aria-current", "step");
+    else b.removeAttribute("aria-current");
+  });
+  if (view === "review") loadReview();
+  if (view === "blur") Blur.open();
+  if (view === "export") loadExport();
+}
+$$(".step").forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
+
+// ------------------------------------------------------------------ jobs
+function poll(kind, onTick, onDone) {
+  const t = setInterval(async () => {
+    const j = await api().job();
+    if (j.kind !== kind) return;
+    onTick(j);
+    if (!j.running) {
+      clearInterval(t);
+      onDone(j);
+    }
+  }, 350);
+}
+
+function showProgress(prefix, j) {
+  $(`#${prefix}-text`).textContent = j.text || "";
+  const bar = $(`#${prefix}-bar`);
+  bar.classList.toggle("indet", j.running && j.frac == null);
+  bar.firstElementChild.style.width = j.frac == null ? "" : `${Math.round(j.frac * 100)}%`;
+  $(`#${prefix}-pct`).innerHTML = j.frac == null ? (j.running ? "…" : "0%")
+    : `${Math.round(j.frac * 100)}<small>%</small>`;
+}
+
+// ------------------------------------------------------------------ 1. recordings
+async function setPaths(paths) {
+  S.paths = [...new Set(paths)];
+  const r = await api().describe_inputs(S.paths);
+  $("#rec-err").textContent = r.ok ? "" : r.error;
+  const files = r.files || [];
+  $("#files").innerHTML = files.map((f) =>
+    `<div class="file"><span>${esc(f.name)}</span><span class="mono">${esc(f.start)}</span><span class="mono">${esc(f.duration)}</span></div>`).join("");
+  const any = files.length > 0;
+  $("#files").hidden = $("#files-actions").hidden = !any;
+  $("#drop-empty").hidden = any;
+  $("#n-files").innerHTML = `${files.length}<small>개</small>`;
+  $("#len-files").textContent = r.total || "0:00";
+  $("#analyze").disabled = !any;
+}
+window.App = { addPaths: (ps) => setPaths(S.paths.concat(ps)) };   // called from Python on drop
+
+$("#pick-files").onclick = $("#add-files").onclick = async () => {
+  const got = await api().pick_files();
+  if (got.length) setPaths(S.paths.concat(got));
+};
+$("#pick-folder").onclick = async () => {
+  const got = await api().pick_folder();
+  if (got) setPaths(S.paths.concat([got]));
+};
+$("#clear-files").onclick = () => setPaths([]);
+
+const drop = $("#drop");
+["dragenter", "dragover"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.remove("over"); }));
+
+$("#analyze").onclick = async () => {
+  const r = await api().start_analyze(S.paths);
+  if (!r.ok) return toast(r.error);
+  $("#analyze").disabled = $("#open-prev").disabled = true;
+  $("#rec-state").textContent = "분석 중";
+  $("#rec-err").textContent = "";
+  poll("analyze", (j) => showProgress("rec", j), (j) => {
+    $("#analyze").disabled = $("#open-prev").disabled = false;
+    if (j.error) {
+      $("#rec-state").textContent = "실패";
+      $("#rec-err").textContent = j.error;
+      return;
+    }
+    $("#rec-state").textContent = "분석 완료";
+    $("#rec-text").textContent = `${j.result.songs}곡 · 저장: ${j.result.path}`;
+    go("review");
+  });
+};
+
+$("#open-prev").onclick = async () => {
+  const p = await api().pick_analysis();
+  if (!p) return;
+  const r = await api().open_analysis(p);
+  if (!r.ok) return toast(r.error);
+  if (r.missing && r.missing.length) toast(`녹화 파일이 없습니다: ${r.missing.join(", ")}`, 6000);
+  $("#rec-state").textContent = "불러옴";
+  $("#rec-text").textContent = r.path;
+  go("review");
+};
+
+// ------------------------------------------------------------------ 2. review
+function setSummary(s) {
+  $("#n-songs").innerHTML = `${s.songs}<small>곡</small>`;
+  $("#n-doubt").innerHTML = `${s.doubtful}<small>개</small>`;
+  $("#n-skip").innerHTML = `${s.skipped}<small>곡</small>`;
+  const tile = $("#doubt-tile");
+  tile.classList.toggle("blue", s.doubtful > 0);
+  $("#doubt-note").textContent = s.doubtful ? `${s.doubtful_songs}곡에서 직접 확인해 주세요` : "모두 확실합니다";
+  $("#to-blur-note").textContent = s.doubtful ? "확인하지 않은 값은 읽은 그대로 씁니다" : "값이 맞으면 다음으로";
+}
+
+function songHTML(r) {
+  const fixes = r.doubtful.map((d) => `
+    <div class="fix" data-name="${esc(d.name)}">
+      <span>${esc(d.label)}</span>
+      <input value="${esc(d.value)}" aria-label="${esc(d.label)}" placeholder="?">
+      <button class="ok">확인</button><em class="msg"></em>
+    </div>`).join("");
+  return `
+    <div class="song${r.doubtful.length ? " doubt" : ""}" data-gi="${r.gi}" data-si="${r.si}">
+      <div class="trk">${r.track ?? "?"}</div>
+      <div style="min-width:0"><div class="name">${esc(r.title)}</div><div class="sub">${esc(r.when)}</div></div>
+      ${r.chart ? `<span class="chart" style="background:${esc(r.colour)};color:${/^#(E|F|ff8|FF8)/i.test(r.colour) ? "#1D1D1F" : "#fff"}">${esc(r.chart)}</span>` : `<span class="sub">보면 미상</span>`}
+      <div class="ach">${esc(r.achievement ?? "–")}</div>
+      <div class="rank">${esc(r.rank ?? "")}</div>
+      <button class="more" title="다른 값 고치기" aria-label="다른 값 고치기">✎</button>
+      ${fixes ? `<div class="fixes">${fixes}</div>` : ""}
+    </div>`;
+}
+
+async function loadReview() {
+  const [games, s] = await Promise.all([api().records(), api().summary()]);
+  if (!s.ok) return;
+  setSummary(s);
+  $("#songs").innerHTML = games.map((g) => `
+    <div class="head"><h3>게임 ${g.game}</h3><span class="label">${esc(g.when)} · ${g.songs.length}곡</span></div>
+    ${g.songs.map(songHTML).join("")}`).join("") || `<div class="empty" style="padding:40px">찾은 곡이 없습니다.</div>`;
+}
+
+async function applyFix(row, name, raw, keep) {
+  const gi = +row.dataset.gi, si = +row.dataset.si;
+  const r = keep ? await api().keep_value(gi, si, name) : await api().set_value(gi, si, name, raw);
+  if (!r.ok) {
+    const m = row.querySelector(`.fix[data-name="${CSS.escape(name)}"] .msg`);
+    if (m) m.textContent = r.error; else toast(r.error);
+    return;
+  }
+  const tmp = document.createElement("div");
+  tmp.innerHTML = songHTML(r.record);
+  row.replaceWith(tmp.firstElementChild);
+  setSummary(r.summary);
+}
+
+$("#songs").addEventListener("click", async (ev) => {
+  const row = ev.target.closest(".song");
+  if (!row) return;
+  if (ev.target.classList.contains("ok")) {
+    const fix = ev.target.closest(".fix");
+    applyFix(row, fix.dataset.name, fix.querySelector("input").value, false);
+  } else if (ev.target.classList.contains("more")) {
+    if (row.querySelector(".editor-row")) return row.querySelector(".editor-row").remove();
+    const recs = await api().records();
+    const r = recs.flatMap((g) => g.songs).find((x) => x.gi === +row.dataset.gi && x.si === +row.dataset.si);
+    const ed = document.createElement("div");
+    ed.className = "editor-row field";
+    ed.innerHTML = `<select>${r.fields.map((f) => `<option value="${esc(f.name)}">${esc(f.label)}</option>`).join("")}</select>
+      <input placeholder="새 값"><button class="btn primary">바꾸기</button><em class="msg" style="color:var(--warn);font-size:12px"></em>`;
+    row.appendChild(ed);
+    const sel = ed.querySelector("select"), inp = ed.querySelector("input");
+    const fill = async () => { inp.value = await api().get_value(r.gi, r.si, sel.value); };
+    sel.onchange = fill;
+    fill();
+    ed.querySelector("button").onclick = async () => {
+      const res = await api().set_value(r.gi, r.si, sel.value, inp.value);
+      if (!res.ok) return (ed.querySelector(".msg").textContent = res.error);
+      const tmp = document.createElement("div");
+      tmp.innerHTML = songHTML(res.record);
+      row.replaceWith(tmp.firstElementChild);
+      setSummary(res.summary);
+      toast("바꿨습니다");
+    };
+  }
+});
+$("#songs").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter" || !ev.target.closest(".fix")) return;
+  const fix = ev.target.closest(".fix");
+  applyFix(ev.target.closest(".song"), fix.dataset.name, ev.target.value, false);
+});
+$("#to-blur").onclick = () => go("blur");
+
+// ------------------------------------------------------------------ 3. blur editor
+const Blur = {
+  frames: [], imgs: [], cur: 0, regions: [], sel: -1, aspect: 16 / 9, drag: null, loaded: false,
+  HANDLE: 12,
+
+  async open() {
+    if (this.loaded) return this.draw();
+    $("#n-regions").textContent = "…";
+    const r = await api().blur_init();
+    if (!r.ok) return toast(r.error);
+    this.loaded = true;
+    this.aspect = r.aspect;
+    this.regions = r.regions.map((x) => ({ ...x }));
+    $("#faces").checked = r.faces;
+    if (!r.detector) {
+      $("#suggest").disabled = true;
+      $("#suggest-note").textContent = "얼굴 인식 모델 없음";
+    }
+    this.imgs = await Promise.all(r.frames.map((src) => new Promise((ok) => {
+      const im = new Image(); im.onload = () => ok(im); im.src = src;
+    })));
+    $("#thumbs").innerHTML = r.frames.map((src, i) => `<img src="${src}" data-i="${i}" alt="장면 ${i + 1}"${i ? "" : ' class="on"'}>`).join("");
+    if (!r.have_preset && r.detector && !this.regions.length) Blur.suggest();
+    this.sync();
+  },
+  box() {                                   // where the camera image sits in the canvas
+    const cv = $("#cv"), W = cv.clientWidth, H = cv.clientHeight;
+    let w = W, h = W / this.aspect;
+    if (h > H) { h = H; w = H * this.aspect; }
+    return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+  },
+  draw() {
+    const cv = $("#cv"), dpr = devicePixelRatio || 1;
+    cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
+    const g = cv.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, cv.clientWidth, cv.clientHeight);
+    const im = this.imgs[this.cur];
+    if (!im) return;
+    const b = this.box();
+    g.drawImage(im, b.x, b.y, b.w, b.h);
+    this.regions.forEach((r, i) => {          // preview: the region as it will look (blurred)
+      const x = b.x + r.x * b.w, y = b.y + r.y * b.h, w = r.w * b.w, h = r.h * b.h;
+      g.save();
+      g.beginPath(); g.rect(x, y, w, h); g.clip();
+      g.filter = "blur(14px)";
+      g.drawImage(im, b.x, b.y, b.w, b.h);
+      g.restore();
+      g.lineWidth = i === this.sel ? 2.5 : 1.5;
+      g.strokeStyle = i === this.sel ? "#0066FF" : "rgba(255,255,255,.85)";
+      g.strokeRect(x, y, w, h);
+      if (i === this.sel) {
+        g.fillStyle = "#0066FF";
+        [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].forEach(([hx, hy]) => {
+          g.beginPath(); g.arc(hx, hy, 5, 0, Math.PI * 2); g.fill();
+        });
+      }
+    });
+  },
+  sync() {
+    $("#n-regions").innerHTML = `${this.regions.length}<small>개</small>`;
+    $("#del-region").disabled = this.sel < 0;
+    this.draw();
+  },
+  rel(ev) {
+    const b = this.box(), rect = $("#cv").getBoundingClientRect();
+    return { x: (ev.clientX - rect.left - b.x) / b.w, y: (ev.clientY - rect.top - b.y) / b.h, b };
+  },
+  hit(p) {
+    const hx = this.HANDLE / p.b.w, hy = this.HANDLE / p.b.h;
+    if (this.sel >= 0) {
+      const r = this.regions[this.sel];
+      const corners = { nw: [r.x, r.y], ne: [r.x + r.w, r.y], sw: [r.x, r.y + r.h], se: [r.x + r.w, r.y + r.h] };
+      for (const [k, [cx, cy]] of Object.entries(corners))
+        if (Math.abs(p.x - cx) < hx && Math.abs(p.y - cy) < hy) return { i: this.sel, corner: k };
+    }
+    for (let i = this.regions.length - 1; i >= 0; i--) {
+      const r = this.regions[i];
+      if (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) return { i };
+    }
+    return null;
+  },
+  down(ev) {
+    const p = this.rel(ev), h = this.hit(p);
+    $("#cv").setPointerCapture(ev.pointerId);
+    if (h && h.corner) {
+      this.drag = { kind: "resize", corner: h.corner, start: { ...this.regions[h.i] }, p };
+    } else if (h) {
+      this.sel = h.i;
+      this.drag = { kind: "move", start: { ...this.regions[h.i] }, p };
+    } else {
+      const c = { x: clamp(p.x), y: clamp(p.y) };
+      this.regions.push({ x: c.x, y: c.y, w: 0, h: 0 });
+      this.sel = this.regions.length - 1;
+      this.drag = { kind: "new", origin: c };
+    }
+    this.sync();
+  },
+  move(ev) {
+    if (!this.drag) return;
+    const p = this.rel(ev), r = this.regions[this.sel], d = this.drag;
+    if (d.kind === "new") {
+      const x = clamp(p.x), y = clamp(p.y);
+      Object.assign(r, { x: Math.min(x, d.origin.x), y: Math.min(y, d.origin.y),
+                         w: Math.abs(x - d.origin.x), h: Math.abs(y - d.origin.y) });
+    } else if (d.kind === "move") {
+      const s = d.start;
+      r.x = Math.min(Math.max(0, s.x + p.x - d.p.x), 1 - s.w);
+      r.y = Math.min(Math.max(0, s.y + p.y - d.p.y), 1 - s.h);
+    } else {
+      const s = d.start;
+      let x0 = s.x, y0 = s.y, x1 = s.x + s.w, y1 = s.y + s.h;
+      if (d.corner.includes("w")) x0 = clamp(p.x); else x1 = clamp(p.x);
+      if (d.corner.includes("n")) y0 = clamp(p.y); else y1 = clamp(p.y);
+      Object.assign(r, { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) });
+    }
+    this.draw();
+  },
+  up() {
+    if (!this.drag) return;
+    const r = this.regions[this.sel];
+    if (r && (r.w < 0.015 || r.h < 0.015)) { this.regions.splice(this.sel, 1); this.sel = -1; }
+    this.drag = null;
+    this.sync();
+  },
+  del() {
+    if (this.sel < 0) return;
+    this.regions.splice(this.sel, 1);
+    this.sel = -1;
+    this.sync();
+  },
+  async suggest() {
+    const r = await api().start_suggest();
+    if (!r.ok) return toast(r.error);
+    $("#suggest").disabled = true;
+    poll("suggest", (j) => { $("#suggest-note").textContent = j.text || "찾는 중…"; }, (j) => {
+      $("#suggest").disabled = false;
+      $("#suggest-note").textContent = "얼굴이 자주 나온 곳";
+      if (j.error) return toast(j.error);
+      if (!j.result.length) return toast("얼굴을 찾지 못했습니다. 직접 그려 주세요.");
+      this.regions = this.regions.concat(j.result);
+      this.sel = -1;
+      this.sync();
+      toast(`${j.result.length}개 영역을 제안했습니다. 넉넉하게 조정해 주세요.`);
+    });
+  },
+};
+const clamp = (v) => Math.min(1, Math.max(0, v));
+const cv = $("#cv");
+cv.addEventListener("pointerdown", (e) => Blur.down(e));
+cv.addEventListener("pointermove", (e) => Blur.move(e));
+cv.addEventListener("pointerup", () => Blur.up());
+new ResizeObserver(() => Blur.draw()).observe($("#stage"));
+$("#thumbs").addEventListener("click", (ev) => {
+  const i = ev.target.dataset.i;
+  if (i === undefined) return;
+  Blur.cur = +i;
+  $$("#thumbs img").forEach((im) => im.classList.toggle("on", im === ev.target));
+  Blur.draw();
+});
+$("#del-region").onclick = () => Blur.del();
+document.addEventListener("keydown", (ev) => {
+  if (S.view !== "blur" || ev.target.matches("input, select")) return;
+  if (ev.key === "Delete" || ev.key === "Backspace") Blur.del();
+  if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+    const n = Blur.imgs.length;
+    if (!n) return;
+    Blur.cur = (Blur.cur + (ev.key === "ArrowRight" ? 1 : n - 1)) % n;
+    $$("#thumbs img").forEach((im, i) => im.classList.toggle("on", i === Blur.cur));
+    Blur.draw();
+  }
+});
+$("#suggest").onclick = () => Blur.suggest();
+$("#save-blur").onclick = async () => {
+  const r = await api().blur_save(Blur.regions, $("#faces").checked);
+  if (!r.ok) return toast(r.error, 5000);
+  toast(`블러 영역 ${r.count}개를 저장했습니다`);
+  go("export");
+};
+
+// ------------------------------------------------------------------ 4. export
+async function loadExport() {
+  const r = await api().export_info();
+  $("#ff-state").textContent = r.ffmpeg ? "준비됨" : "설치 필요";
+  $("#ff-path").textContent = r.ffmpeg ? r.ffmpeg.split(/[\\/]/).slice(-3).join("/") : "winget install Gyan.FFmpeg";
+  if (!S.outDir) S.outDir = r.out;
+  $("#out-dir").textContent = S.outDir;
+  $("#start-export").disabled = !r.ffmpeg;
+}
+$$(".seg button").forEach((b) => b.addEventListener("click", () => {
+  S.mode = b.dataset.mode;
+  $$(".seg button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+}));
+$("#pick-out").onclick = async () => {
+  const d = await api().pick_folder();
+  if (d) { S.outDir = d; $("#out-dir").textContent = d; }
+};
+$("#open-out").onclick = async () => {
+  const r = await api().open_path(S.outDir);
+  if (!r.ok) toast("아직 만든 영상이 없습니다");
+};
+$("#start-export").onclick = async () => {
+  const r = await api().start_export(S.mode, S.outDir);
+  if (!r.ok) return toast(r.error, 5000);
+  $("#start-export").disabled = true;
+  $("#ex-state").textContent = "만드는 중";
+  $("#ex-err").textContent = "";
+  poll("export", (j) => showProgress("ex", j), (j) => {
+    $("#start-export").disabled = false;
+    if (j.error) {
+      $("#ex-state").textContent = "실패";
+      $("#ex-err").textContent = j.error;
+      return;
+    }
+    $("#ex-state").textContent = "완료";
+    $("#ex-text").textContent = `${j.result.length}개 파일 · ${Math.round(j.elapsed / 60)}분 걸림`;
+    $("#outs-tile").hidden = false;
+    $("#outs").innerHTML = j.result.map((f) => `
+      <div class="out"><span><i class="ok-dot"></i>${esc(f.name)}</span>
+      <span class="mono">${(f.size / 1048576).toFixed(0)} MB</span>
+      <button class="btn ghost" data-open="${esc(f.path)}">열기</button></div>`).join("");
+  });
+};
+$("#outs").addEventListener("click", (ev) => {
+  const p = ev.target.dataset.open;
+  if (p) api().open_path(p);
+});
+
+window.addEventListener("pywebviewready", () => go("rec"));
