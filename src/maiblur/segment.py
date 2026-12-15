@@ -34,6 +34,7 @@ class SongSegment:
     complete: bool
     intro_times: list[float] = field(default_factory=list)
     result_times: list[float] = field(default_factory=list)
+    track: int | None = None   # from Sample.track (the intro reads), when known
 
 
 @dataclass
@@ -135,6 +136,7 @@ def segment(samples: list[Sample]) -> list[Game]:
             complete=bool(song.intro) and bool(song.result) and not song.broken,
             intro_times=list(song.intro),
             result_times=list(song.result),
+            track=song.track,
         ))
 
     def end_game() -> None:

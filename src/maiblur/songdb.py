@@ -356,6 +356,10 @@ class SongDB:
                 pass
         return img
 
+    def cover(self, song: Song) -> np.ndarray | None:
+        """The song's album art (BGR; from the cache, downloaded if needed), or None."""
+        return _as_bgr(self._loader(song))
+
     def _cover_feature(self, song: Song) -> np.ndarray | None:
         key = song.image_url
         if key in self._features:

@@ -1,0 +1,173 @@
+"""Command line: ``python -m maiblur analyze <files or folder>... [--layout woorigame2]
+[--out analysis.json] [--no-prompt] [--refresh-songs]``.
+
+After the analysis the table is printed, then - when stdin is a terminal and --no-prompt is
+not given - every doubtful field is asked one by one (Enter keeps the read value).  Values
+still doubtful are marked "?" in the table and listed in the JSON's "doubtful".
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import TextIO
+
+from .analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, field_value,
+                      format_table, save_analysis, set_field, song_label)
+from .layout import load_layout
+from .songdb import COVER_DIR, SongDB
+
+
+def cache_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "maiblur" / "cache"
+
+
+class _Line:
+    """A self-overwriting progress line (plain lines when not a terminal)."""
+
+    def __init__(self, out: TextIO):
+        self.out = out
+        self.tty = hasattr(out, "isatty") and out.isatty()
+        self._last = 0.0
+
+    def show(self, text: str, final: bool = False) -> None:
+        now = time.monotonic()
+        if not final and now - self._last < 0.5:
+            return
+        self._last = now
+        if self.tty:
+            self.out.write("\r" + text + " " * 8 + ("\n" if final else ""))
+        elif final:
+            self.out.write(text + "\n")
+        self.out.flush()
+
+
+def load_songdb(out: TextIO, refresh: bool = False) -> SongDB:
+    """Song list from the cache (refreshed when old); on the first run every album cover is
+    downloaded once (~116 MB) with a progress line."""
+    cdir = cache_dir()
+    db = SongDB.load(cdir, refresh=refresh)
+    if db.status == "empty-offline":
+        return db
+    covers = cdir / COVER_DIR
+    if not covers.is_dir() or not any(covers.iterdir()):
+        line = _Line(out)
+        out.write("처음 실행: 앨범 아트를 한 번 받아 둡니다 (약 116 MB)\n")
+        ready = db.prefetch_all(lambda d, n: line.show(f"앨범 아트 받는 중… {d}/{n}"))
+        line.show(f"앨범 아트 {ready}개 준비됨", final=True)
+    return db
+
+
+def review(a: Analysis, ask: Callable[[str], str], out: TextIO) -> int:
+    """Ask the user about every doubtful field, one at a time.  Enter keeps the shown
+    value; a typed value is validated and applied.  Either way the field is no longer
+    doubtful and the record is marked edited.  Returns the number of fields asked; stops
+    quietly at EOF (the remaining fields stay doubtful)."""
+    asked = 0
+    for game in a.games:
+        for rec in game:
+            for name in _sorted_fields(rec.doubtful):
+                label = FIELD_LABELS.get(name, name)
+                out.write(f"\n[{song_label(a, rec)}] {label} - 읽은 값이 확실하지 않습니다\n")
+                hint = ""
+                if name == "title":
+                    for k, (_, title, score) in enumerate(rec.alternatives, 1):
+                        out.write(f"  {k}) {title}  ({score:.2f})\n")
+                    hint = "번호를 고르거나 곡명을 입력, "
+                elif name == "prev_achievement":
+                    hint = "첫 플레이는 0, "
+                elif name == "combo":
+                    hint = "FC/FC+/AP/AP+/-, "
+                default = field_value(rec, name)
+                asked += 1
+                while True:
+                    try:
+                        raw = ask(f"  {label} [{default}] ({hint}Enter=그대로): ")
+                    except EOFError:
+                        out.write("\n")
+                        return asked
+                    if not raw.strip():
+                        break
+                    try:
+                        set_field(rec, name, raw)
+                        break
+                    except ValueError as e:
+                        out.write(f"  잘못된 값: {e}\n")
+                rec.doubtful.discard(name)
+                rec.edited = True
+    return asked
+
+
+def _progress(line: _Line) -> Callable[[str, float, float], None]:
+    def fmt(s: float) -> str:
+        return f"{int(s) // 60}:{int(s) % 60:02d}"
+
+    def cb(stage: str, done: float, total: float) -> None:
+        if stage == "classify":
+            line.show(f"분석 중… 화면 판별 {fmt(done)} / {fmt(total)}", final=done >= total)
+        else:
+            what = "곡 시작 화면 읽기" if stage == "intro" else "결과 화면 읽기"
+            line.show(f"분석 중… {what} {int(done)}/{int(total)}", final=done >= total)
+    return cb
+
+
+def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
+    layout = load_layout(args.layout)
+    db = load_songdb(out, args.refresh_songs)
+    if db.status == "empty-offline":
+        out.write("곡 목록을 받을 수 없어(오프라인, 캐시 없음) 곡명 없이 분석합니다.\n")
+    elif db.status == "stale-cache":
+        out.write("곡 목록을 새로 받지 못해 저장된 목록을 씁니다.\n")
+    t0 = time.perf_counter()
+    a = analyze([Path(p) for p in args.paths], layout, db, progress=_progress(_Line(out)))
+    out.write(f"분석 완료 ({time.perf_counter() - t0:.0f}초)\n\n감지 결과\n")
+    out.write(format_table(a) + "\n")
+
+    n_doubt = sum(len(r.doubtful) for g in a.games for r in g)
+    interactive = not args.no_prompt and hasattr(stdin, "isatty") and stdin.isatty()
+    if n_doubt and interactive:
+        out.write(f"\n확실하지 않은 값 {n_doubt}개를 확인합니다.\n")
+
+        def ask(prompt: str) -> str:
+            out.write(prompt)
+            out.flush()
+            line = stdin.readline()
+            if not line:
+                raise EOFError
+            return line.rstrip("\r\n")
+        review(a, ask, out)
+        out.write("\n수정 반영 결과\n" + format_table(a) + "\n")
+    elif n_doubt:
+        out.write(f"\n확실하지 않은 값 {n_doubt}개는 '?'로 표시하고 JSON의 \"doubtful\"에 "
+                  "남겼습니다.\n")
+    out_path = Path(args.out)
+    save_analysis(a, out_path)
+    out.write(f"저장: {out_path}\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="maiblur", description="maimai 플레이 녹화 분석")
+    sub = p.add_subparsers(dest="command", required=True)
+    an = sub.add_parser("analyze", help="녹화를 분석해 곡별 기록을 JSON으로 저장")
+    an.add_argument("paths", nargs="+", help="녹화 파일 또는 폴더")
+    an.add_argument("--layout", default="woorigame2", help="화면 구성 (기본 woorigame2)")
+    an.add_argument("--out", default="analysis.json", help="결과 JSON 경로")
+    an.add_argument("--no-prompt", action="store_true",
+                    help="확실하지 않은 값을 묻지 않고 '?'로 표시만 함")
+    an.add_argument("--refresh-songs", action="store_true", help="곡 목록을 새로 받기")
+    return p
+
+
+def main(argv: list[str] | None = None, stdin: TextIO | None = None,
+         stdout: TextIO | None = None) -> int:
+    stdin = stdin if stdin is not None else sys.stdin
+    stdout = stdout if stdout is not None else sys.stdout
+    args = build_parser().parse_args(argv)
+    if args.command == "analyze":
+        return _analyze_cmd(args, stdin, stdout)
+    return 2

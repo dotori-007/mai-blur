@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
@@ -58,6 +58,7 @@ class ResultInfo:
     dx_score: int | None      # None: not readable (e.g. still sliding in)
     dx_score_max: int | None
     rating: int | None
+    my_best: float | None = None  # "MY BEST" plate (previous best); None: absent/unread
 
 
 @dataclass
@@ -68,6 +69,20 @@ class SongRecord:
     song_id: str | None
     title: str | None
     confidence: float
+    # field names whose value is doubtful (readers.read_*_detail names, plus "title" for an
+    # unconfirmed song match); the user is asked about exactly these
+    doubtful: set[str] = field(default_factory=set)
+    edited: bool = False          # the user confirmed / changed values
+    # song-match candidates, best first: (song_id, title, score)
+    alternatives: list[tuple[str, str, float]] = field(default_factory=list)
+    cover: np.ndarray | None = None   # album art from the song DB (BGR)
+
+    @property
+    def prev_achievement(self) -> float | None:
+        """Previous best: the intro's record, else the result screen's MY BEST."""
+        if self.intro is not None:
+            return self.intro.prev_achievement
+        return self.result.my_best if self.result is not None else None
 
 
 # (minimum achievement, rank), checked top-down.
