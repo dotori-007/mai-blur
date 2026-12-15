@@ -21,5 +21,7 @@ maiblur = ["layouts/*.json", "assets/glyphs/*/*.png", "assets/glyphs/*/calib.jso
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# network tests download ~110 MB: opt in with  -m network  (slow stays in the default run)
+addopts = "-m 'not network'"
 markers = ["slow: tests on real recordings (deselect with -m \"not slow\")",
            "network: downloads the song list / covers (skips when offline; -m \"not network\" to deselect)"]

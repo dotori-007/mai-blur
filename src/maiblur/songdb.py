@@ -26,10 +26,13 @@ is left the filter is relaxed step by step (misread level, new songs) with a pen
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import re
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -45,7 +48,8 @@ from .records import ChartType, Difficulty
 DATA_URL = "https://dp4p6x0xfi5o9.cloudfront.net/maimai/data.json"
 COVER_URL = DATA_URL.rsplit("/", 1)[0] + "/img/cover/"
 USER_AGENT = "maiblur/0.1 (maimai recording analyser)"
-REQUEST_TIMEOUT = 30.0          # seconds, every request
+REQUEST_TIMEOUT = 30.0          # seconds, the song list
+COVER_TIMEOUT = (5.0, 30.0)     # (connect, read): a dead network must fail fast per cover
 SONGS_FILE = "songs.json"
 COVER_DIR = "covers"
 FEATURE_VERSION = 1
@@ -65,6 +69,7 @@ STAGE_PENALTY = (1.0, 0.9, 0.75, 0.5)   # exact / adjacent level / type+difficul
 # Recommended threshold for SongRecord.confidence (see the Task 8 report): measured right
 # matches score 1.0, right songs removed from the DB score <= 0.2.
 CONFIDENCE_OK = 0.6
+NEEDS_CONFIRM_BELOW = 0.85
 
 Chart = tuple[ChartType, Difficulty, str]
 _DIFFICULTY = {"basic": Difficulty.BASIC, "advanced": Difficulty.ADVANCED,
@@ -80,7 +85,10 @@ class Song:
     image_url: str
     # (chart type, difficulty, level); a chart whose level differs between regions appears
     # once per level (jp and international)
-    charts: list[Chart] = field(default_factory=list)
+    charts: tuple[Chart, ...] = field(default_factory=tuple)
+
+    def __post_init__(self):
+        object.__setattr__(self, "charts", tuple(self.charts))
 
 
 @dataclass
@@ -97,12 +105,26 @@ class JacketMatch:
     def fallback(self) -> bool:
         return self.stage > 0
 
+    @property
+    def needs_confirmation(self) -> bool:
+        """Show the user the jacket and `alternatives` before trusting this match.
+
+        Measured on 17 fixture jackets against real covers (filtered by chart): right matches
+        score 0.933-0.999 with margin 0.287-0.498 (confidence 1.00); with the right song
+        removed the best wrong candidate scores 0.412-0.689 with margin <= 0.072 (confidence
+        0.00).  Nothing was observed in between, so the confidence is saturated: 0.6 and 0.85
+        separate the fixtures equally well.  The rule is therefore driven by what is not
+        measured: a relaxed filter (stage >= 2 ignores the level / chart, stage 3 has no chart
+        information) is unverified evidence, and so is any confidence below 0.85 (stage 1
+        tops out at 0.9, a clean stage 0 match at 1.0)."""
+        return self.song is None or self.stage >= 2 or self.confidence < NEEDS_CONFIRM_BELOW
+
 
 # ---------------------------------------------------------------- network
 
-def _http_get(url: str) -> bytes:
+def _http_get(url: str, timeout=REQUEST_TIMEOUT) -> bytes:
     """The only network access.  Always with a timeout and a generic User-Agent."""
-    r = requests.get(url, timeout=REQUEST_TIMEOUT, headers={"User-Agent": USER_AGENT})
+    r = requests.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
     r.raise_for_status()
     return r.content
 
@@ -134,7 +156,7 @@ def parse_songs(data: dict) -> list[Song]:
                         _add(charts, (ctype, diff, str(ov["level"])))
             if not all(isinstance(v, str) for v in (sid, title, img)):
                 continue
-            out.append(Song(sid, title, artist, COVER_URL + img, charts))
+            out.append(Song(sid, title, artist, COVER_URL + img, tuple(charts)))
         except (KeyError, TypeError, ValueError):
             continue
     return out
@@ -154,7 +176,7 @@ def _read_cache(path: Path) -> tuple[list[Song], float] | None:
         if d.get("source") != DATA_URL:
             return None
         songs = [Song(s["id"], s["title"], s["artist"], s["image_url"],
-                      [(ChartType(c[0]), Difficulty(c[1]), c[2]) for c in s["charts"]])
+                      tuple((ChartType(c[0]), Difficulty(c[1]), c[2]) for c in s["charts"]))
                  for s in d["songs"]]
         return songs, float(d["fetched"])
     except (OSError, ValueError, KeyError, TypeError, IndexError):
@@ -162,10 +184,20 @@ def _read_cache(path: Path) -> tuple[list[Song], float] | None:
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
+    """Write via a uniquely named temp file in the same directory (safe with several
+    writers: the last complete file wins, no reader ever sees a partial one)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- features
@@ -257,11 +289,14 @@ def _cache_name(url: str) -> str:
 
 class SongDB:
     def __init__(self, songs: list[Song], cache_dir: Path | None = None,
-                 cover_loader: Callable[[Song], np.ndarray | None] | None = None):
+                 cover_loader: Callable[[Song], np.ndarray | None] | None = None,
+                 status: str = "manual"):
         self.songs = list(songs)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.status = status     # "fresh" | "cache" | "stale-cache" | "empty-offline" | "manual"
         self._loader = cover_loader or self._download_cover
         self._features: dict[str, np.ndarray | None] = {}
+        self._failed: set[str] = set()      # covers that failed this session: not retried
 
     # ---- loading
     @classmethod
@@ -269,41 +304,52 @@ class SongDB:
              max_age_days: float | None = MAX_AGE_DAYS) -> "SongDB":
         """Cached song list when there is one (refreshed when `refresh` or older than
         `max_age_days`), otherwise downloaded; offline -> the cache even if stale; no cache
-        either -> an empty DB.  Never raises for network or data problems."""
+        either -> an empty DB.  Never raises for network or data problems.  `status` says
+        which: "fresh" (just downloaded), "cache", "stale-cache" (refresh failed),
+        "empty-offline"."""
         cache_dir = Path(cache_dir)
         path = cache_dir / SONGS_FILE
         cached = _read_cache(path)
         stale = cached is None or refresh or (
             max_age_days is not None and time.time() - cached[1] > max_age_days * 86400)
-        if stale:
-            try:
-                songs = parse_songs(json.loads(_http_get(DATA_URL).decode("utf-8")))
-                if not songs:
-                    raise ValueError("no songs in the downloaded data")
-                _write_atomic(path, json.dumps(_dump(songs), ensure_ascii=False).encode("utf-8"))
-                return cls(songs, cache_dir)
-            except (requests.RequestException, ValueError, TypeError, AttributeError, OSError):
-                pass
-        return cls(cached[0] if cached else [], cache_dir)
+        if not stale:
+            return cls(cached[0], cache_dir, status="cache")
+        try:
+            songs = parse_songs(json.loads(_http_get(DATA_URL).decode("utf-8")))
+            if not songs:
+                raise ValueError("no songs in the downloaded data")
+        except (requests.RequestException, ValueError, TypeError, AttributeError, OSError):
+            if cached:
+                return cls(cached[0], cache_dir, status="stale-cache")
+            return cls([], cache_dir, status="empty-offline")
+        try:            # an unwritable cache must not throw the fresh list away
+            _write_atomic(path, json.dumps(_dump(songs), ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            pass
+        return cls(songs, cache_dir, status="fresh")
 
     # ---- covers
     def _download_cover(self, song: Song) -> np.ndarray | None:
         path = self.cache_dir / COVER_DIR / _cache_name(song.image_url) if self.cache_dir else None
-        data = None
         if path is not None and path.exists():
             try:
-                data = path.read_bytes()
+                img = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
             except OSError:
-                data = None
-        if data is None:
-            try:
-                data = _http_get(song.image_url)
-            except (requests.RequestException, OSError):
-                return None
+                img = None
+            if img is not None:
+                return img
+            try:                    # corrupt / truncated cache file: repair by re-downloading
+                path.unlink()
+            except OSError:
+                pass
+        try:
+            data = _http_get(song.image_url, COVER_TIMEOUT)
+        except (requests.RequestException, OSError):
+            return None
         img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             return None
-        if path is not None and not path.exists():
+        if path is not None:
             try:
                 _write_atomic(path, data)
             except OSError:
@@ -314,13 +360,17 @@ class SongDB:
         key = song.image_url
         if key in self._features:
             return self._features[key]
+        if key in self._failed:
+            return None
         fpath = (self.cache_dir / FEATURE_DIR / (_cache_name(key) + ".npy")
                  if self.cache_dir else None)
         vec = None
         if fpath is not None and fpath.exists():
             try:
-                vec = np.load(fpath)
-            except (OSError, ValueError):
+                vec = np.load(fpath, allow_pickle=False)
+                if vec.shape != (THUMB * THUMB * 3,) or vec.dtype != np.float32:
+                    vec = None      # wrong / stale feature file: recompute
+            except (OSError, ValueError, EOFError):
                 vec = None
         if vec is None:
             img = _as_bgr(self._loader(song))
@@ -328,27 +378,51 @@ class SongDB:
                 vec = cover_feature(img)
                 if fpath is not None:
                     try:
-                        fpath.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = fpath.with_name(fpath.name + ".tmp.npy")
-                        np.save(tmp, vec)
-                        tmp.replace(fpath)
+                        buf = io.BytesIO()
+                        np.save(buf, vec)
+                        _write_atomic(fpath, buf.getvalue())
                     except OSError:
                         pass
-        if vec is not None:       # a failed download is retried next time
+        if vec is None:
+            self._failed.add(key)   # not retried within this session (prefetch retries)
+        else:
             self._features[key] = vec
         return vec
 
-    def prefetch(self, songs: list[Song] | None = None, workers: int = 8) -> int:
-        """Download covers / compute features for `songs` (default: all) -> number ready."""
-        todo = self.songs if songs is None else songs
+    def _fetch_many(self, songs: list[Song], workers: int, progress, retry: bool) -> int:
+        by_url: dict[str, Song] = {}
+        for s in songs:                      # one job per distinct cover file
+            by_url.setdefault(s.image_url, s)
+        if retry:
+            self._failed -= set(by_url)
+        total, done, ready = len(by_url), 0, 0
         with ThreadPoolExecutor(workers) as ex:
-            return sum(v is not None for v in ex.map(self._cover_feature, todo))
+            for fut in as_completed([ex.submit(self._cover_feature, s) for s in by_url.values()]):
+                done += 1
+                ready += fut.result() is not None
+                if progress:
+                    progress(done, total)
+        return ready
+
+    def prefetch(self, songs: list[Song] | None = None, workers: int = 8,
+                 progress: Callable[[int, int], None] | None = None) -> int:
+        """Download covers and compute features for `songs` (default all), deduped by cover
+        URL; failed covers are retried.  `progress(done, total)` after each cover.  Returns
+        the number of covers ready."""
+        return self._fetch_many(self.songs if songs is None else songs, workers, progress, True)
+
+    def prefetch_all(self, progress: Callable[[int, int], None] | None = None,
+                     workers: int = 8) -> int:
+        """First-run download of every cover (~1700 files, ~115 MB) into the cache."""
+        return self.prefetch(None, workers, progress)
 
     def _ensure(self, songs: list[Song]) -> None:
-        """Fetch the covers of a candidate list in parallel (most are not cached yet)."""
-        missing = [s for s in songs if s.image_url not in self._features]
+        """Fetch the not yet cached covers of a candidate list in parallel; covers that
+        already failed this session are not retried."""
+        missing = [s for s in songs if s.image_url not in self._features
+                   and s.image_url not in self._failed]
         if len(missing) > 2:
-            self.prefetch(missing)
+            self._fetch_many(missing, 8, None, False)
 
     # ---- candidates
     def _stage_candidates(self, ctype, diff, level):
@@ -387,7 +461,9 @@ class SongDB:
                 if s.image_url not in best or sc > best[s.image_url][0]:
                     best[s.image_url] = (sc, s, vec)
             if not best:
-                continue          # no cover obtainable for this stage: try a wider one
+                # no cover obtainable (network down?): a wider stage would only fail again
+                # on more covers
+                return JacketMatch(None, 0.0, stage=stage, candidates=len(cands))
             ranked = sorted(best.values(), key=lambda t: -t[0])
             score, song, top_vec = ranked[0]
             # the runner-up must be a different artwork: STD / DX / utage entries of one
