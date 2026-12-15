@@ -12,3 +12,5 @@ analysis_assets/
 *.mov
 build/
 dist/
+# exported videos and chapter files
+output/
