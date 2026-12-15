@@ -2,6 +2,7 @@
 
 A song is TRACK_INTRO -> PLAY -> RESULT.  Tolerances (see tests):
 * runs shorter than ``min_run`` samples are absorbed by the previous run (``smooth``);
+* a song is complete when PLAY was followed by RESULT without a gap; the intro is optional;
 * a gap > MAX_GAP seconds between samples marks an in-progress intro/play song incomplete;
 * an OTHER run of >= GAME_BREAK_OTHER seconds ends the game; shorter OTHER runs (e.g. the
   pre-start OPTION screen between intro and play) and any SONG_SELECT/TRANSITION belong to
@@ -133,7 +134,10 @@ def segment(samples: list[Sample]) -> list[Game]:
             play_start=song.play_start,
             result_start=song.result[0] if song.result else None,
             result_end=song.result_end,
-            complete=bool(song.intro) and bool(song.result) and not song.broken,
+            # complete = play + result without a recording gap; the intro is optional (a
+            # recording may start mid-play: intro_start stays None, the video starts at
+            # play_start)
+            complete=bool(song.result) and not song.broken,
             intro_times=list(song.intro),
             result_times=list(song.result),
             track=song.track,

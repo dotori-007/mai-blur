@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import TextIO
 
 from .analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, field_value,
-                      format_table, save_analysis, set_field, song_label)
+                      format_table, free_path, is_pristine, save_analysis, set_field,
+                      song_label)
+from .inputs import discover_inputs
 from .layout import load_layout
 from .songdb import COVER_DIR, SongDB
 
@@ -116,6 +118,16 @@ def _progress(line: _Line) -> Callable[[str, float, float], None]:
 
 
 def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
+    paths = [Path(p) for p in args.paths]
+    try:
+        files = discover_inputs(paths)
+    except (ValueError, OSError) as e:
+        out.write(f"오류: 입력 파일을 열 수 없습니다 - {e}\n")
+        return 2
+    if not files:
+        out.write("오류: 분석할 녹화 파일(.mp4 .mkv .mov)이 없습니다: "
+                  + ", ".join(str(p) for p in paths) + "\n")
+        return 2
     layout = load_layout(args.layout)
     db = load_songdb(out, args.refresh_songs)
     if db.status == "empty-offline":
@@ -123,14 +135,22 @@ def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
     elif db.status == "stale-cache":
         out.write("곡 목록을 새로 받지 못해 저장된 목록을 씁니다.\n")
     t0 = time.perf_counter()
-    a = analyze([Path(p) for p in args.paths], layout, db, progress=_progress(_Line(out)))
+    a = analyze(paths, layout, db, progress=_progress(_Line(out)))
     out.write(f"분석 완료 ({time.perf_counter() - t0:.0f}초)\n\n감지 결과\n")
     out.write(format_table(a) + "\n")
 
+    # never silently replace an analysis the user has edited (by hand or at the prompts)
+    out_path = Path(args.out)
+    if out_path.exists() and not is_pristine(out_path):
+        new_path = free_path(out_path)
+        out.write(f"\n{out_path}에는 수정한 내용이 있어 덮어쓰지 않고 {new_path}에 저장합니다.\n")
+        out_path = new_path
+    save_analysis(a, out_path)           # saved before any prompt: Ctrl-C loses nothing
+
     n_doubt = sum(len(r.doubtful) for g in a.games for r in g)
-    interactive = not args.no_prompt and hasattr(stdin, "isatty") and stdin.isatty()
-    if n_doubt and interactive:
-        out.write(f"\n확실하지 않은 값 {n_doubt}개를 확인합니다.\n")
+    tty = hasattr(stdin, "isatty") and stdin.isatty()
+    if n_doubt and not args.no_prompt and tty:
+        out.write(f"\n확실하지 않은 값 {n_doubt}개를 확인합니다. (저장됨: {out_path})\n")
 
         def ask(prompt: str) -> str:
             out.write(prompt)
@@ -139,13 +159,18 @@ def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
             if not line:
                 raise EOFError
             return line.rstrip("\r\n")
-        review(a, ask, out)
+        try:
+            review(a, ask, out)
+        except KeyboardInterrupt:
+            out.write(f"\n중단했습니다. 확인 전 분석 결과는 {out_path}에 저장되어 있습니다.\n")
+            return 130
         out.write("\n수정 반영 결과\n" + format_table(a) + "\n")
+        save_analysis(a, out_path)
     elif n_doubt:
+        why = ("--no-prompt" if args.no_prompt
+               else "터미널이 아니라 묻지 않음 — --no-prompt 결과로 저장")
         out.write(f"\n확실하지 않은 값 {n_doubt}개는 '?'로 표시하고 JSON의 \"doubtful\"에 "
-                  "남겼습니다.\n")
-    out_path = Path(args.out)
-    save_analysis(a, out_path)
+                  f"남겼습니다 ({why}).\n")
     out.write(f"저장: {out_path}\n")
     return 0
 

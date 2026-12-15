@@ -27,7 +27,7 @@ came back None because it was unreadable - is doubtful.  Field names: "track", "
 "level", "prev_achievement", "prev_dx_score" (intro); "achievement", "combo", "fast", "late",
 "dx_score", "rating", "judgements.<row>.<col>" (result).  A rank-logo disagreement is charged
 to "achievement" (the rank is derived from it), a DX max that does not fit the table to
-"dx_score", a combo badge disagreement to "combo".  Difficulty and chart type are colour
+"dx_score" and the (up to 3) weakest table cells, a combo badge disagreement to "combo".  Difficulty and chart type are colour
 tests without a confidence and are never reported doubtful.
 """
 from __future__ import annotations
@@ -58,6 +58,7 @@ P_EXTRA = 0.97             # a field had glyphs that are not part of the parsed 
 P_INCOMPLETE = 0.97        # a font used for the frame lacks some digits (once per frame)
 P_IMPLAUSIBLE = 0.6        # an optional value (rating, DX, track total, prev DX) was
                            # unreadable, implausible or doubtful and is returned as None
+DXMAX_SUSPECT_CELLS = 3    # table cells doubted when the DX max does not fit the table
 P_TRACK_MISMATCH = 0.5     # main-screen track number != sub-monitor "TRACK n/m"
 # A value containing a glyph below this confidence (glyphs.glyph_confidence) is doubtful:
 # a required value raises ReadError, an optional one becomes None (with P_IMPLAUSIBLE).
@@ -481,6 +482,13 @@ def read_table(frame: np.ndarray, layout: Layout, ctx: _Ctx) -> tuple[Judgements
     return Judgements(rows), dy
 
 
+def _weak_cells(ctx: _Ctx) -> list[str]:
+    """Up to DXMAX_SUSPECT_CELLS table cells not read at full confidence, weakest first."""
+    cells = sorted((c, k) for k, c in ctx.field_conf.items()
+                   if k.startswith("judgements.") and c < 1.0)
+    return [k for _, k in cells[:DXMAX_SUSPECT_CELLS]]
+
+
 def combo_for(j: Judgements, dx_score: int | None, dx_score_max: int | None) -> str | None:
     """FC: no MISS; FC+: no GOOD either; AP: no GREAT either; AP+: DX score is the maximum
     (every note CRITICAL PERFECT - the table does not show non-break CRITICALs, and 101%
@@ -595,7 +603,9 @@ def read_result_detail(frame: np.ndarray, layout: Layout,
     if m and ctx.accept(sc, extra, "dx_score"):
         dx, dx_max = int(m.group(1)), int(m.group(2))
         if dx_max != 3 * total_notes(judgements) or dx > dx_max:
-            ctx.penalize(P_DXMAX, "dx_max != 3 x notes", ["dx_score"])
+            # either the DX score or a table cell is wrong: doubt the DX score and the
+            # weakest table cells (a real 8->6 misread scored 0.958, the lowest cell)
+            ctx.penalize(P_DXMAX, "dx_max != 3 x notes", ["dx_score"] + _weak_cells(ctx))
     else:
         ctx.optional_missing("dx_score")
 

@@ -13,6 +13,7 @@ Pass order (one decode of every input, then seeks only to the frames that are re
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -223,7 +224,9 @@ def _build_record(src: FrameSource, seg: SongSegment, intro: _IntroRead | None,
             doubtful.discard("prev_achievement")
         else:
             doubtful.add("prev_achievement")
-            if info is not None and v is not None:      # best guess as the default
+            # an unsure MY BEST is only a default where the intro gave nothing; a doubtful
+            # intro value is kept (the user is asked either way)
+            if info is not None and info.prev_achievement is None and v is not None:
                 info.prev_achievement, info.prev_rank = v, rank_for(v)
     jacket = info.jacket if info is not None else readers.read_result_jacket(frame, layout)
     sid, title, mconf, confirm, alts, cover = _identify(songdb, jacket, info)
@@ -238,8 +241,8 @@ def _build_record(src: FrameSource, seg: SongSegment, intro: _IntroRead | None,
 
 
 def skip_reason(seg: SongSegment) -> str:
-    if seg.intro_start is None:
-        return "시작 화면 없음"
+    """Why a song is in Analysis.skipped.  Songs without an intro are not skipped (the
+    recording started mid-play: identified by the result screen)."""
     if seg.result_start is None or not seg.complete:
         return "녹화 끊김"
     return "결과 화면 읽기 실패"
@@ -382,10 +385,40 @@ def _sorted_fields(fields) -> list[str]:
     return sorted(fields, key=lambda f: (order.index(f) if f in order else len(order), f))
 
 
+def _seg_start(seg: SongSegment) -> float:
+    return seg.intro_start if seg.intro_start is not None else seg.play_start
+
+
+def skipped_by_game(a: Analysis) -> list[list[SongSegment]]:
+    """Skipped songs per game (the game whose time span is nearest); a last extra list
+    holds those that belong to no game (there are no games)."""
+    out: list[list[SongSegment]] = [[] for _ in range(len(a.games) + 1)]
+    spans = []
+    for game in a.games:
+        first, last = game[0].segment, game[-1].segment
+        end = last.result_end if last.result_end is not None else last.play_start
+        spans.append((_seg_start(first), end))
+    for seg in a.skipped:
+        t = _seg_start(seg)
+        if not spans:
+            out[-1].append(seg)
+            continue
+        dist = [max(lo - t, t - hi, 0.0) for lo, hi in spans]
+        out[dist.index(min(dist))].append(seg)
+    return out
+
+
+def _skip_line(a: Analysis, seg: SongSegment) -> str:
+    t = seg.track if seg.track is not None else "?"
+    return f"건너뜀: {_fmt_time(_time(a, seg))} TRACK {t} ({skip_reason(seg)})"
+
+
 def format_table(a: Analysis) -> str:
     lines: list[str] = []
+    skipped = skipped_by_game(a)
     for gi, game in enumerate(a.games, 1):
-        lines.append(f"게임 {gi} ({_fmt_time(_time(a, game[0].segment))}, {len(game)}곡)")
+        extra = f" · 건너뜀 {len(skipped[gi - 1])}" if skipped[gi - 1] else ""
+        lines.append(f"게임 {gi} ({_fmt_time(_time(a, game[0].segment))}, {len(game)}곡{extra})")
         rows = [_row(r) for r in game]
         wt = max([_width("곡명")] + [_width(r[1]) for r in rows])
         wc = max([_width("보면")] + [_width(r[2]) for r in rows])
@@ -404,9 +437,8 @@ def format_table(a: Analysis) -> str:
                 t = track_of(rec)
                 labels = ", ".join(FIELD_LABELS.get(f, f) for f in _sorted_fields(rec.doubtful))
                 lines.append(f"    #{t if t is not None else '?'} 확인 필요: {labels}")
-    for seg in a.skipped:
-        t = seg.track if seg.track is not None else "?"
-        lines.append(f"건너뜀: {_fmt_time(_time(a, seg))} TRACK {t} ({skip_reason(seg)})")
+        lines += [_skip_line(a, seg) for seg in skipped[gi - 1]]
+    lines += [_skip_line(a, seg) for seg in skipped[-1]]
     return "\n".join(lines)
 
 
@@ -597,8 +629,45 @@ def save_analysis(a: Analysis, path: Path) -> None:
                          time=(lambda w: w.isoformat(sep=" ") if w else None)(_time(a, s)))
                     for s in a.skipped],
     }
+    d["checksum"] = _checksum(d)
     base.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(_dumps(d) + "\n", encoding="utf-8")
+
+
+def _dumps(d: dict) -> str:
+    return json.dumps(d, ensure_ascii=False, indent=2)
+
+
+def _checksum(d: dict) -> str:
+    """Hash of the content written by save_analysis (without the checksum itself)."""
+    body = {k: v for k, v in d.items() if k != "checksum"}
+    return hashlib.sha256(_dumps(body).encode("utf-8")).hexdigest()
+
+
+def is_pristine(path: Path) -> bool:
+    """True when `path` is an analysis written by save_analysis and not changed since -
+    neither edited by hand nor holding values the user confirmed at the prompts - so a
+    new analysis may replace it."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(d, dict) or d.get("checksum") != _checksum(d):
+        return False
+    games = d.get("games") or []
+    return not any(isinstance(r, dict) and r.get("edited") for g in games
+                   if isinstance(g, list) for r in g)
+
+
+def free_path(path: Path) -> Path:
+    """`path` itself if unused, else the first free <stem>-<n><suffix>."""
+    path = Path(path)
+    n = 0
+    cand = path
+    while cand.exists():
+        n += 1
+        cand = path.with_name(f"{path.stem}-{n}{path.suffix}")
+    return cand
 
 
 class _Reader:
