@@ -1,13 +1,17 @@
 """Group classified frame samples into songs and games (pure functions, no video access).
 
 A song is TRACK_INTRO -> PLAY -> RESULT.  Tolerances (see tests):
-* runs shorter than ``min_run`` samples are absorbed by the previous run (``smooth``);
+* runs shorter than ``min_run`` samples are absorbed by the previous run (``smooth``), but
+  never across a recording gap;
 * a song is complete when PLAY was followed by RESULT without a gap; the intro is optional;
-* a gap > MAX_GAP seconds between samples marks an in-progress intro/play song incomplete;
-* an OTHER run of >= GAME_BREAK_OTHER seconds ends the game; shorter OTHER runs (e.g. the
+* a gap > MAX_GAP seconds between samples (a recording cut, e.g. between two files) closes
+  the song in progress - incomplete unless its result was already seen - and whatever comes
+  after the gap starts a new song (a PLAY after the gap is a song recorded from mid-play);
+* an OTHER run or a recording gap of >= GAME_BREAK_OTHER seconds ends the game; shorter OTHER runs (e.g. the
   pre-start OPTION screen between intro and play) and any SONG_SELECT/TRANSITION belong to
   the current song / gap between songs;
-* ``track`` returning to 1 (when known) starts a new game.
+* ``track`` (intro reads, and the sub monitor during play) changing starts a new song,
+  returning to 1 (when known) a new game.
 """
 from __future__ import annotations
 
@@ -43,19 +47,26 @@ class Game:
     songs: list[SongSegment]
 
 
+def _gap(a: Sample, b: Sample) -> bool:
+    return b.t - a.t > MAX_GAP
+
+
 def smooth(samples: list[Sample], min_run: int = 2) -> list[Sample]:
-    """Absorb runs shorter than ``min_run`` into the preceding run's kind."""
+    """Absorb runs shorter than ``min_run`` into the preceding run's kind.  A recording gap
+    (> MAX_GAP) ends a run, and a run right after a gap is never absorbed."""
     if not samples:
         return []
     out: list[Sample] = []
     i = 0
     prev_kind: ScreenKind | None = None
     while i < len(samples):
-        j = i
-        while j < len(samples) and samples[j].kind == samples[i].kind:
+        j = i + 1
+        while (j < len(samples) and samples[j].kind == samples[i].kind
+               and not _gap(samples[j - 1], samples[j])):
             j += 1
         kind = samples[i].kind
-        if j - i < min_run and prev_kind is not None:
+        after_gap = i > 0 and _gap(samples[i - 1], samples[i])
+        if j - i < min_run and prev_kind is not None and not after_gap:
             kind = prev_kind
         out.extend(Sample(s.t, kind, s.track) for s in samples[i:j])
         prev_kind = kind
@@ -68,7 +79,7 @@ class _Run:
     kind: ScreenKind
     samples: list[Sample]
     end_t: float  # time at which the run ends (start of the next sample, or last t)
-    gap_before: bool
+    gap_before: float  # length of the recording gap before the run (0.0: none)
 
     @property
     def start_t(self) -> float:
@@ -82,9 +93,9 @@ class _Run:
 def _runs(samples: list[Sample]) -> list[_Run]:
     runs: list[_Run] = []
     cur: list[Sample] = []
-    gap = False
+    gap = 0.0
 
-    def flush(next_t: float | None, next_gap: bool) -> None:
+    def flush(next_t: float | None, next_gap: float) -> None:
         nonlocal cur, gap
         if cur:
             end = next_t if next_t is not None and not next_gap else cur[-1].t
@@ -93,11 +104,11 @@ def _runs(samples: list[Sample]) -> list[_Run]:
         gap = next_gap
 
     for s in samples:
-        gapped = bool(cur) and s.t - cur[-1].t > MAX_GAP
+        gapped = s.t - cur[-1].t if cur and _gap(cur[-1], s) else 0.0
         if cur and (s.kind != cur[0].kind or gapped):
             flush(s.t, gapped)
         cur.append(s)
-    flush(None, False)
+    flush(None, 0.0)
     return runs
 
 
@@ -108,7 +119,6 @@ class _Song:
         self.play_start: float | None = None
         self.result_end: float | None = None
         self.phase = "intro"  # intro | play | result
-        self.broken = False
         self.track: int | None = None
 
     def note_track(self, samples: list[Sample]) -> None:
@@ -134,10 +144,10 @@ def segment(samples: list[Sample]) -> list[Game]:
             play_start=song.play_start,
             result_start=song.result[0] if song.result else None,
             result_end=song.result_end,
-            # complete = play + result without a recording gap; the intro is optional (a
-            # recording may start mid-play: intro_start stays None, the video starts at
-            # play_start)
-            complete=bool(song.result) and not song.broken,
+            # complete = play + result (a recording gap closes the song, so they are
+            # always gap-free); the intro is optional (a recording may start mid-play:
+            # intro_start stays None, the video starts at play_start)
+            complete=bool(song.result),
             intro_times=list(song.intro),
             result_times=list(song.result),
             track=song.track,
@@ -151,17 +161,23 @@ def segment(samples: list[Sample]) -> list[Game]:
         songs = []
 
     for run in _runs(smooth(samples)):
-        if run.gap_before and cur is not None:
-            if cur.phase == "result":
-                close_song()
+        if run.gap_before:
+            # recording cut: the song in progress ends here (without a result it is
+            # incomplete -> skipped); what follows the gap is a new song
+            if run.gap_before >= GAME_BREAK_OTHER:
+                end_game()
             else:
-                cur.broken = True
+                close_song()
         times = [s.t for s in run.samples]
         kind = run.kind
 
         if kind in (ScreenKind.TRACK_INTRO, ScreenKind.PLAY) and cur is not None:
             run_track = next((x.track for x in run.samples if x.track is not None), None)
-            if cur.track is not None and run_track is not None and run_track != cur.track:
+            # the play right after an intro is that intro's song: a disagreeing play track
+            # is a misread, not a new song (the intro's track is kept)
+            after_intro = kind == ScreenKind.PLAY and cur.phase == "intro"
+            if (cur.track is not None and run_track is not None and run_track != cur.track
+                    and not after_intro):
                 close_song()  # track number changed: a different song, whatever lies between
                 cur = None
 
