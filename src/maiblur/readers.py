@@ -45,8 +45,8 @@ import numpy as np
 
 from .glyphs import GLYPH_ROOT, GlyphReader, main_cluster
 from .layout import Layout, Rect, crop, load_layout
-from .records import (JUDGEMENT_COLS, JUDGEMENT_ROWS, ChartType, IntroInfo, Judgements,
-                      ResultInfo, DIFFICULTY_MIN_MARGIN,
+from .records import (JUDGEMENT_COLS, JUDGEMENT_ROWS, ChartType, Difficulty, IntroInfo,
+                      Judgements, ResultInfo, DIFFICULTY_MIN_MARGIN,
                       classify_difficulty_detail, rank_for)
 
 RANK_ROOT = Path(__file__).parent / "assets" / "ranks"
@@ -189,6 +189,9 @@ FIELDS: dict[str, Field] = {
                          ink_hsv((0, 12, 40, 255, 60, 235), (165, 179, 40, 255, 60, 235))),
     "intro_track": Field("main.intro_track_num", "intro_track", ink_dark(120)),
     "intro_level": Field("main.intro_level", "intro_level", ink_hsv((0, 179, 0, 45, 240, 255))),
+    # Re:MASTER cards: purple digits on a white badge (same font)
+    "intro_level_remaster": Field("main.intro_level", "intro_level",
+                                  ink_hsv((120, 155, 110, 255, 60, 255))),
     "intro_prev_ach": Field("main.intro_prev_ach", "intro_prev", ink_hsv(PREV_YELLOW), up=3),
     "intro_prev_dx": Field("main.intro_prev_dx", "intro_prev",
                            ink_hsv((0, 179, 0, 100, 200, 255)), up=3, vclose=3),
@@ -719,9 +722,12 @@ def read_intro_detail(frame: np.ndarray, layout: Layout,
     if CHART_BLUE_DOUBT[0] <= blue <= CHART_BLUE_DOUBT[1]:
         ctx.penalize(P_COLOUR, f"chart badge blue {blue:.2f}", ["chart_type"])
 
-    # the intro_level font has only seen 1-4 and "+" (no 10, 10+, 15, levels below 10): an
-    # unreadable level is a doubtful None, not a lost intro (track, chart, record, jacket)
-    lv = ctx.field(frame, layout, "intro_level", DIGITS + "+", off, "level")
+    # the intro_level font has only seen 0-4 and "+" (no 5-9): an unreadable level is a
+    # doubtful None, not a lost intro (track, chart, record, jacket).  Re:MASTER cards show
+    # purple digits on white; only then is the purple rule used (MASTER cards are purple
+    # themselves, so a fallback would read card pixels as digits)
+    name = "intro_level_remaster" if difficulty == Difficulty.REMASTER else "intro_level"
+    lv = ctx.field(frame, layout, name, DIGITS + "+", off, "level")
     m, sc, extra = match_glyphs(lv, r"^\d{1,2}\+?$")
     level = None
     if m and ctx.accept(sc, extra, "level"):

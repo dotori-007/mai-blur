@@ -102,14 +102,15 @@ def rank_for(achievement: float) -> str:
 
 
 # Reference card-border colours, RGB.  MASTER values come from the two fixture recordings
-# (v1 median BGR (230,110,180), v2 (228,82,161)); the rest are nominal maimai colours,
-# not yet calibrated against real frames (no fixtures carry them).
+# (v1 median BGR (230,110,180), v2 (228,82,161)); EXPERT and Re:MASTER add the medians of
+# the user captures intro_expert_lv10 / intro_remaster_13p (tests/fixtures/crops); BASIC,
+# ADVANCED and UTAGE are nominal maimai colours, not yet calibrated against real frames.
 DIFFICULTY_REFS_RGB: dict[Difficulty, list[tuple[int, int, int]]] = {
     Difficulty.BASIC: [(70, 200, 70)],
     Difficulty.ADVANCED: [(250, 190, 10)],
-    Difficulty.EXPERT: [(250, 70, 80)],
+    Difficulty.EXPERT: [(250, 70, 80), (255, 96, 120)],
     Difficulty.MASTER: [(180, 110, 230), (161, 82, 228)],
-    Difficulty.REMASTER: [(235, 225, 250)],
+    Difficulty.REMASTER: [(235, 225, 250), (228, 210, 235)],
     Difficulty.UTAGE: [(255, 60, 190)],
 }
 
