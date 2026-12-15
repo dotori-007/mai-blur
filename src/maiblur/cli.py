@@ -2,8 +2,10 @@
 [--out analysis.json] [--no-prompt] [--refresh-songs]``.
 
 After the analysis the table is printed, then - when stdin is a terminal and --no-prompt is
-not given - every doubtful field is asked one by one (Enter keeps the read value).  Values
-still doubtful are marked "?" in the table and listed in the JSON's "doubtful".
+not given - every doubtful field is asked one by one (Enter keeps the read value), and then
+"틀린 값이 있으면 수정하시겠어요? [y/N]" offers to change any field of any song.  Values
+still doubtful are marked "?" in the table and listed in the JSON's "doubtful".  The JSON is
+saved before the prompts and again after them (also on Ctrl-C); it may be edited by hand.
 """
 from __future__ import annotations
 
@@ -13,14 +15,22 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from importlib import resources
 from typing import TextIO
 
-from .analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, field_value,
-                      format_table, free_path, is_pristine, save_analysis, set_field,
-                      song_label)
+import cv2
+
+from .analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, editable_fields,
+                      field_value, format_table, free_path, is_pristine, save_analysis,
+                      set_field, song_label)
 from .inputs import discover_inputs
 from .layout import load_layout
 from .songdb import COVER_DIR, SongDB
+
+
+def builtin_layouts() -> list[str]:
+    return sorted(p.name[:-5] for p in (resources.files("maiblur") / "layouts").iterdir()
+                  if p.name.endswith(".json"))
 
 
 def cache_dir() -> Path:
@@ -64,44 +74,137 @@ def load_songdb(out: TextIO, refresh: bool = False) -> SongDB:
     return db
 
 
-def review(a: Analysis, ask: Callable[[str], str], out: TextIO) -> int:
+class _Eof(Exception):
+    pass
+
+
+def _prompt_value(rec, name: str, ask: Callable[[str], str], out: TextIO, songdb) -> bool:
+    """Ask one field until a valid value or Enter.  True when a typed value was applied,
+    False for Enter (value kept); _Eof at end of input."""
+    label = FIELD_LABELS.get(name, name)
+    hint = ""
+    if name == "title":
+        for k, (_, title, score) in enumerate(rec.alternatives, 1):
+            out.write(f"  {k}) {title}  ({score:.2f})\n")
+        hint = "번호를 고르거나 곡명을 입력, " if rec.alternatives else "곡명을 입력, "
+    elif name == "prev_achievement":
+        hint = "첫 플레이는 0, "
+    elif name == "combo":
+        hint = "FC/FC+/AP/AP+/-, "
+    elif name == "difficulty":
+        hint = "BASIC/ADVANCED/EXPERT/MASTER/REMASTER/UTAGE, "
+    elif name == "chart_type":
+        hint = "STD/DX, "
+    default = field_value(rec, name)
+    while True:
+        try:
+            raw = ask(f"  {label} [{default}] ({hint}Enter=그대로): ")
+        except EOFError:
+            raise _Eof from None
+        if not raw.strip():
+            return False
+        try:
+            set_field(rec, name, raw, songdb)
+            return True
+        except ValueError as e:
+            out.write(f"  잘못된 값: {e}\n")
+
+
+def review(a: Analysis, ask: Callable[[str], str], out: TextIO, songdb=None) -> int:
     """Ask the user about every doubtful field, one at a time.  Enter keeps the shown
-    value; a typed value is validated and applied.  Either way the field is no longer
-    doubtful and the record is marked edited.  Returns the number of fields asked; stops
-    quietly at EOF (the remaining fields stay doubtful)."""
+    value; a typed value is validated and applied (a newly chosen song brings its cover
+    from `songdb`).  Either way the field is no longer doubtful and the record is marked
+    edited.  Returns the number of fields asked; stops quietly at EOF (the remaining fields
+    stay doubtful)."""
     asked = 0
     for game in a.games:
         for rec in game:
             for name in _sorted_fields(rec.doubtful):
                 label = FIELD_LABELS.get(name, name)
                 out.write(f"\n[{song_label(a, rec)}] {label} - 읽은 값이 확실하지 않습니다\n")
-                hint = ""
-                if name == "title":
-                    for k, (_, title, score) in enumerate(rec.alternatives, 1):
-                        out.write(f"  {k}) {title}  ({score:.2f})\n")
-                    hint = "번호를 고르거나 곡명을 입력, "
-                elif name == "prev_achievement":
-                    hint = "첫 플레이는 0, "
-                elif name == "combo":
-                    hint = "FC/FC+/AP/AP+/-, "
-                default = field_value(rec, name)
                 asked += 1
-                while True:
-                    try:
-                        raw = ask(f"  {label} [{default}] ({hint}Enter=그대로): ")
-                    except EOFError:
-                        out.write("\n")
-                        return asked
-                    if not raw.strip():
-                        break
-                    try:
-                        set_field(rec, name, raw)
-                        break
-                    except ValueError as e:
-                        out.write(f"  잘못된 값: {e}\n")
+                try:
+                    _prompt_value(rec, name, ask, out, songdb)
+                except _Eof:
+                    out.write("\n")
+                    return asked
                 rec.doubtful.discard(name)
                 rec.edited = True
     return asked
+
+
+_YES = ("y", "yes", "ㅛ", "예", "네")
+
+
+def _resolve_field(rec, raw: str) -> str | None:
+    """A field typed as its number in editable_fields (judgement cells excluded), its name
+    ("achievement", "tap.miss", "judgements.tap.miss") or its Korean label."""
+    names = editable_fields(rec)
+    main = [n for n in names if not n.startswith("judgements.")]
+    raw = raw.strip()
+    if raw.isdigit():
+        k = int(raw)
+        return main[k - 1] if 1 <= k <= len(main) else None
+    key = raw.lower()
+    for n in names:
+        if key in (n, n.removeprefix("judgements.")) or raw == FIELD_LABELS.get(n):
+            return n
+    return None
+
+
+def edit_values(a: Analysis, ask: Callable[[str], str], out: TextIO, songdb=None) -> int:
+    """The spec's "틀린 값이 있으면 수정하시겠어요? [y/N]" step: on y, repeatedly a song number,
+    a field and its new value, until Enter at the song prompt.  A changed field is no longer
+    doubtful and its record is marked edited.  Returns the number of changed fields; stops
+    quietly at EOF."""
+    recs = [(gi, rec) for gi, game in enumerate(a.games, 1) for rec in game]
+    if not recs:
+        return 0
+    changed = 0
+    try:
+        try:
+            if ask("\n틀린 값이 있으면 수정하시겠어요? [y/N] ").strip().lower() not in _YES:
+                return 0
+        except EOFError:
+            raise _Eof from None
+        while True:
+            out.write("\n")
+            for k, (gi, rec) in enumerate(recs, 1):
+                out.write(f"  {k}) 게임 {gi} · {song_label(a, rec)}\n")
+            try:
+                raw = ask(f"곡 번호 (1~{len(recs)}, Enter=끝): ").strip()
+            except EOFError:
+                raise _Eof from None
+            if not raw:
+                return changed
+            if not raw.isdigit() or not 1 <= int(raw) <= len(recs):
+                out.write(f"  잘못된 번호: {raw}\n")
+                continue
+            rec = recs[int(raw) - 1][1]
+            main = [n for n in editable_fields(rec) if not n.startswith("judgements.")]
+            out.write("  " + "  ".join(f"{k}) {FIELD_LABELS[n]} [{field_value(rec, n)}]"
+                                       for k, n in enumerate(main, 1)) + "\n")
+            out.write("  판정 칸은 tap.great 처럼 입력 (tap/hold/slide/touch/break . "
+                      "critical/perfect/great/good/miss)\n")
+            while True:
+                try:
+                    raw = ask("항목 번호 또는 이름 (Enter=곡 다시 고르기): ").strip()
+                except EOFError:
+                    raise _Eof from None
+                if not raw:
+                    break
+                name = _resolve_field(rec, raw)
+                if name is None:
+                    out.write(f"  알 수 없는 항목: {raw}\n")
+                    continue
+                if _prompt_value(rec, name, ask, out, songdb):
+                    rec.doubtful.discard(name)
+                    rec.edited = True
+                    changed += 1
+                break
+    except _Eof:
+        out.write("\n")
+        return changed
 
 
 def _progress(line: _Line) -> Callable[[str, float, float], None]:
@@ -128,14 +231,26 @@ def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
         out.write("오류: 분석할 녹화 파일(.mp4 .mkv .mov)이 없습니다: "
                   + ", ".join(str(p) for p in paths) + "\n")
         return 2
-    layout = load_layout(args.layout)
-    db = load_songdb(out, args.refresh_songs)
-    if db.status == "empty-offline":
-        out.write("곡 목록을 받을 수 없어(오프라인, 캐시 없음) 곡명 없이 분석합니다.\n")
-    elif db.status == "stale-cache":
-        out.write("곡 목록을 새로 받지 못해 저장된 목록을 씁니다.\n")
-    t0 = time.perf_counter()
-    a = analyze(paths, layout, db, progress=_progress(_Line(out)))
+    try:
+        layout = load_layout(args.layout)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        out.write(f"오류: 화면 구성 '{args.layout}'을(를) 불러올 수 없습니다 "
+                  f"(기본 제공: {', '.join(builtin_layouts())}, 또는 .json 경로) - {e}\n")
+        return 2
+    try:
+        db = load_songdb(out, args.refresh_songs)
+        if db.status == "empty-offline":
+            out.write("곡 목록을 받을 수 없어(오프라인, 캐시 없음) 곡명 없이 분석합니다.\n")
+        elif db.status == "stale-cache":
+            out.write("곡 목록을 새로 받지 못해 저장된 목록을 씁니다.\n")
+        t0 = time.perf_counter()
+        a = analyze(paths, layout, db, progress=_progress(_Line(out)))
+    except KeyboardInterrupt:
+        out.write("\n중단했습니다. 분석 결과는 저장하지 않았습니다.\n")
+        return 130
+    except (ValueError, OSError, cv2.error) as e:
+        out.write(f"\n오류: 분석 중 녹화 파일을 읽지 못했습니다 - {e}\n")
+        return 1
     out.write(f"분석 완료 ({time.perf_counter() - t0:.0f}초)\n\n감지 결과\n")
     out.write(format_table(a) + "\n")
 
@@ -149,9 +264,7 @@ def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
 
     n_doubt = sum(len(r.doubtful) for g in a.games for r in g)
     tty = hasattr(stdin, "isatty") and stdin.isatty()
-    if n_doubt and not args.no_prompt and tty:
-        out.write(f"\n확실하지 않은 값 {n_doubt}개를 확인합니다. (저장됨: {out_path})\n")
-
+    if not args.no_prompt and tty and a.games:
         def ask(prompt: str) -> str:
             out.write(prompt)
             out.flush()
@@ -159,19 +272,25 @@ def _analyze_cmd(args, stdin: TextIO, out: TextIO) -> int:
             if not line:
                 raise EOFError
             return line.rstrip("\r\n")
+        changed = 0
         try:
-            review(a, ask, out)
+            if n_doubt:
+                out.write(f"\n확실하지 않은 값 {n_doubt}개를 확인합니다. (저장됨: {out_path})\n")
+                changed += review(a, ask, out, db)
+            changed += edit_values(a, ask, out, db)
         except KeyboardInterrupt:
-            out.write(f"\n중단했습니다. 확인 전 분석 결과는 {out_path}에 저장되어 있습니다.\n")
+            save_analysis(a, out_path)
+            out.write(f"\n중단했습니다. 지금까지 입력한 값까지 {out_path}에 저장했습니다.\n")
             return 130
-        out.write("\n수정 반영 결과\n" + format_table(a) + "\n")
-        save_analysis(a, out_path)
+        if changed:
+            out.write("\n수정 반영 결과\n" + format_table(a) + "\n")
+            save_analysis(a, out_path)
     elif n_doubt:
         why = ("--no-prompt" if args.no_prompt
                else "터미널이 아니라 묻지 않음 — --no-prompt 결과로 저장")
         out.write(f"\n확실하지 않은 값 {n_doubt}개는 '?'로 표시하고 JSON의 \"doubtful\"에 "
                   f"남겼습니다 ({why}).\n")
-    out.write(f"저장: {out_path}\n")
+    out.write(f"저장: {out_path} (틀린 값은 이 JSON 파일을 텍스트 편집기로 직접 고쳐도 됩니다)\n")
     return 0
 
 
@@ -196,3 +315,15 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None,
     if args.command == "analyze":
         return _analyze_cmd(args, stdin, stdout)
     return 2
+
+
+def entry() -> None:
+    """Console entry point (``mai-blur`` and ``python -m maiblur``)."""
+    # redirected output defaults to the ANSI code page, which lacks many Japanese titles
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())
