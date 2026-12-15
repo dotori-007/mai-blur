@@ -21,7 +21,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 maiblur = ["layouts/*.json", "assets/glyphs/*/*.png", "assets/glyphs/*/calib.json",
-           "assets/ranks/*.png"]
+           "assets/ranks/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
