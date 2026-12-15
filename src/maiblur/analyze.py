@@ -188,6 +188,19 @@ def _read_my_best(back: list[tuple[float, np.ndarray]], layout: Layout
     return best
 
 
+def chart_of(rec: SongRecord | None = None, *, rec_info: IntroInfo | None = None,
+             result: ResultInfo | None = None):
+    """Where a record's chart info (difficulty, level, chart_type) lives: the intro card, or
+    for songs without one the result-screen header (None when neither was read)."""
+    if rec is not None:
+        rec_info, result = rec.intro, rec.result
+    if rec_info is not None:
+        return rec_info
+    if result is not None and result.difficulty is not None:
+        return result
+    return None
+
+
 def _identify(songdb: SongDB | None, jacket: np.ndarray | None, intro: IntroInfo | None,
               doubtful: set[str] = frozenset()):
     """-> (song_id, title, confidence, needs_confirmation, alternatives, cover).  Doubtful
@@ -269,8 +282,12 @@ def _build_record(src: FrameSource, seg: SongSegment, intro: _IntroRead | None,
             # intro value is kept (the user is asked either way)
             if info is not None and info.prev_achievement is None and v is not None:
                 info.prev_achievement, info.prev_rank = v, rank_for(v)
+    if info is None:
+        result.difficulty, result.level, result.chart_type, cdoubt =             readers.read_result_chart(frame, layout)
+        doubtful |= cdoubt
     jacket = info.jacket if info is not None else readers.read_result_jacket(frame, layout)
-    sid, title, mconf, confirm, alts, cover = _identify(songdb, jacket, info, doubtful)
+    chart = chart_of(rec_info=info, result=result)
+    sid, title, mconf, confirm, alts, cover = _identify(songdb, jacket, chart, doubtful)
     if mconf is not None:
         confs.append(mconf)
         if confirm:
@@ -406,8 +423,8 @@ def _row(rec: SongRecord) -> list[str]:
     t = track_of(rec)
     num = (str(t) if t is not None else "?") + _q(rec, "track")
     title = (rec.title or "?") + _q(rec, "title")
-    if rec.intro is not None:
-        i = rec.intro
+    i = chart_of(rec)
+    if i is not None:
         level = i.level if i.level is not None else ("" if "level" in rec.doubtful else "-")
         chart = (f"{i.chart_type.value}{_q(rec, 'chart_type')} "
                  f"{i.difficulty.value}{_q(rec, 'difficulty')} {level}{_q(rec, 'level')}")
@@ -492,6 +509,7 @@ def format_table(a: Analysis) -> str:
 
 _LEVEL_RE = re.compile(r"^\d{1,2}\+?$")
 INTRO_FIELDS = ("track_total", "chart_type", "difficulty", "level", "prev_dx_score")
+CHART_FIELDS = ("difficulty", "level", "chart_type")  # also on the result screen
 _DIFFICULTY_NAMES = {d.value: d for d in Difficulty} | {"RE:MASTER": Difficulty.REMASTER,
                                                          "RE MASTER": Difficulty.REMASTER}
 _CHART_NAMES = {"STD": ChartType.STD, "STANDARD": ChartType.STD, "SD": ChartType.STD,
@@ -500,7 +518,8 @@ _CHART_NAMES = {"STD": ChartType.STD, "STANDARD": ChartType.STD, "SD": ChartType
 
 def editable_fields(rec: SongRecord) -> list[str]:
     """Field names the user may change for this record (intro fields need an intro)."""
-    return [f for f in FIELD_LABELS if rec.intro is not None or f not in INTRO_FIELDS]
+    return [f for f in FIELD_LABELS if rec.intro is not None or f not in INTRO_FIELDS
+            or (f in CHART_FIELDS and chart_of(rec) is not None)]
 
 
 def _parse_ach(raw: str, allow_none: bool = False) -> float | None:
@@ -548,8 +567,10 @@ def field_value(rec: SongRecord, name: str) -> str:
         return f"{r.achievement:.4f}"
     if name == "dx_score":
         return "" if r.dx_score is None else f"{r.dx_score}/{r.dx_score_max}"
-    if name in ("difficulty", "chart_type"):
-        return "" if i is None else getattr(i, name).value
+    if name in ("difficulty", "chart_type", "level"):
+        c = chart_of(rec)
+        v = getattr(c, name) if c is not None else None
+        return "" if v is None else (v if isinstance(v, str) else v.value)
     obj = i if name in ("track_total", "level", "prev_dx_score") else r
     v = getattr(obj, name, None) if obj is not None else None
     return "-" if v is None and name in ("combo", "prev_dx_score") else ("" if v is None else str(v))
@@ -597,6 +618,8 @@ def set_field(rec: SongRecord, name: str, raw: str, songdb: SongDB | None = None
 
 def _set_field(rec: SongRecord, name: str, raw: str, songdb) -> None:
     i, r = rec.intro, rec.result
+    if name in CHART_FIELDS:
+        i = chart_of(rec)     # the intro card, or the result-screen header
     raw = raw.strip()
     if name in INTRO_FIELDS and i is None:
         raise ValueError("곡 시작 화면이 녹화되지 않은 곡이라 이 값은 없습니다")
@@ -721,6 +744,9 @@ def _record_to_json(a: Analysis, rec: SongRecord, base: Path, prefix: str) -> di
                        "fast": r.fast, "late": r.late, "dx_score": r.dx_score,
                        "dx_score_max": r.dx_score_max, "rating": r.rating,
                        "my_best": r.my_best, "judgements": r.judgements.rows}
+        if r.difficulty is not None:
+            d["result"] |= {"difficulty": r.difficulty.value, "level": r.level,
+                            "chart_type": r.chart_type.value}
     return d
 
 
@@ -925,6 +951,13 @@ def _record_from(R: _Reader, d, w) -> SongRecord:
             dx_score_max=R.int(dr, "dx_score_max", wr, none=True),
             rating=R.int(dr, "rating", wr, none=True),
             my_best=None if my_best == 0.0 else my_best)
+        if dr.get("difficulty") is not None:            # chart info of a song without intro
+            level = R.str(dr, "level", wr, none=True)
+            if level is not None and not _LEVEL_RE.match(level):
+                R.fail(f"{wr}.level", f"13, 13+ 같은 형식이어야 합니다 (현재 {level!r})")
+            result.difficulty = R.enum(dr, "difficulty", wr, Difficulty)
+            result.level = level
+            result.chart_type = R.enum(dr, "chart_type", wr, ChartType)
     if result is None:
         R.fail(f"{w}.result", "곡 기록에는 결과(result)가 있어야 합니다")
     doubtful = R.list(d, "doubtful", w)

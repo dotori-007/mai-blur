@@ -59,6 +59,10 @@ class ResultInfo:
     dx_score_max: int | None
     rating: int | None
     my_best: float | None = None  # "MY BEST" plate (previous best); None: absent/unread
+    # chart info from the result screen's header (read for songs without an intro)
+    difficulty: Difficulty | None = None
+    level: str | None = None
+    chart_type: ChartType | None = None
 
 
 @dataclass

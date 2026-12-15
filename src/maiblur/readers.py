@@ -68,6 +68,9 @@ P_COLOUR = 0.8             # difficulty colour / chart badge close to the decisi
 # fractions in the middle third between them are doubtful
 CHART_BLUE_THRESHOLD = 0.12
 CHART_BLUE_DOUBT = (0.06, 0.18)
+# the result-screen badge region holds more band around the badge: DX ~0.01, STD 0.16-0.20
+RESULT_CHART_BLUE_THRESHOLD = 0.08
+RESULT_CHART_BLUE_DOUBT = (0.04, 0.12)
 # A value containing a glyph below this confidence (glyphs.glyph_confidence) is doubtful:
 # a required value raises ReadError, an optional one becomes None (with P_IMPLAUSIBLE).
 GLYPH_FLOOR = 0.8
@@ -192,6 +195,9 @@ FIELDS: dict[str, Field] = {
     # Re:MASTER cards: purple digits on a white badge (same font)
     "intro_level_remaster": Field("main.intro_level", "intro_level",
                                   ink_hsv((120, 155, 110, 255, 60, 255))),
+    "result_level": Field("main.result_level", "intro_level", ink_hsv((0, 179, 0, 45, 240, 255))),
+    "result_level_remaster": Field("main.result_level", "intro_level",
+                                   ink_hsv((120, 155, 110, 255, 60, 255))),
     "intro_prev_ach": Field("main.intro_prev_ach", "intro_prev", ink_hsv(PREV_YELLOW), up=3),
     "intro_prev_dx": Field("main.intro_prev_dx", "intro_prev",
                            ink_hsv((0, 179, 0, 100, 200, 255)), up=3, vclose=3),
@@ -654,6 +660,33 @@ def read_result_my_best(frame: np.ndarray, layout: Layout,
     if v is None or v == 0.0 or not ctx.accept(sc, extra, "my_best"):
         return None, 0.0
     return v, ctx.confidence
+
+
+def read_result_chart(frame: np.ndarray, layout: Layout, glyph_root: Path = GLYPH_ROOT
+                      ) -> tuple[Difficulty, str | None, ChartType, set[str]]:
+    """Result-screen header: difficulty band colour, chart badge, "LV 13+" ->
+    (difficulty, level or None, chart type, doubtful field names).  Same rules as the
+    intro card (colour margin, badge blue band, white or Re:MASTER purple digits)."""
+    ctx = _Ctx(glyph_root)
+    off = main_offset(frame, layout, "main.result_anchor")
+    px = crop(frame, region(layout, "main.result_diff_band", off)).reshape(-1, 3)
+    difficulty, margin = classify_difficulty_detail(tuple(int(v) for v in np.median(px, axis=0)))
+    if margin < DIFFICULTY_MIN_MARGIN:
+        ctx.penalize(P_COLOUR, f"difficulty colour margin {margin:.0f}", ["difficulty"])
+    hsv = _hsv(crop(frame, region(layout, "main.result_chart_badge", off)))
+    blue = np.count_nonzero(cv2.inRange(hsv, (95, 150, 150), (115, 255, 255))) / hsv[..., 0].size
+    ctype = ChartType.STD if blue > RESULT_CHART_BLUE_THRESHOLD else ChartType.DX
+    if RESULT_CHART_BLUE_DOUBT[0] <= blue <= RESULT_CHART_BLUE_DOUBT[1]:
+        ctx.penalize(P_COLOUR, f"chart badge blue {blue:.2f}", ["chart_type"])
+    name = "result_level_remaster" if difficulty == Difficulty.REMASTER else "result_level"
+    m, sc, extra = match_glyphs(ctx.field(frame, layout, name, DIGITS + "+", off, "level"),
+                                r"^\d{1,2}\+?$")
+    level = None
+    if m and ctx.accept(sc, extra, "level"):
+        level = m.group()
+    else:
+        ctx.optional_missing("level")
+    return difficulty, level, ctype, ctx.doubtful
 
 
 def read_result_jacket(frame: np.ndarray, layout: Layout) -> np.ndarray:
