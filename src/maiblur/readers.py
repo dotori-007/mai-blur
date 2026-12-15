@@ -579,6 +579,13 @@ def read_result_scored(frame: np.ndarray, layout: Layout,
     return info, ctx.confidence
 
 
+def read_result_jacket(frame: np.ndarray, layout: Layout) -> np.ndarray:
+    """The small jacket next to the title, top-left of the result card (BGR crop).  Used to
+    identify songs whose track intro was not recorded."""
+    off = main_offset(frame, layout, "main.result_anchor")
+    return crop(frame, region(layout, "main.result_jacket", off)).copy()
+
+
 def read_result(main_frame: np.ndarray, layout: Layout) -> ResultInfo:
     """Read the result screen (main + sub monitor are both in the one frame)."""
     return read_result_scored(main_frame, layout)[0]
