@@ -77,8 +77,13 @@ class Analysis:
         return min(f.start - timedelta(seconds=f.offset_s) for f in self.inputs)
 
     def wall(self, t: float | None) -> datetime | None:
-        t0 = self.t0
-        return None if t0 is None or t is None else t0 + timedelta(seconds=t)
+        """Wall-clock time of global time t, from the start of the file that holds it
+        (files can be days apart; global time just runs one file after the other)."""
+        if t is None or not self.inputs:
+            return None
+        files = sorted(self.inputs, key=lambda f: f.offset_s)
+        f = next((f for f in reversed(files) if f.offset_s <= t), files[0])
+        return f.start + timedelta(seconds=t - f.offset_s)
 
 
 # ---------------------------------------------------------------- frame access
