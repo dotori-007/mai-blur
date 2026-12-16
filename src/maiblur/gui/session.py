@@ -315,26 +315,37 @@ class Session:
         src = an.FrameSource(self.a.inputs)
         cache: dict[str, list] = {}
 
+        from ..screens import ScreenClassifier
+        clf = ScreenClassifier(self.layout)
+
         def frames_of(screen: str) -> list:
             if screen not in cache:
-                cache[screen] = [f for f in (src.get(t) for t in sources.frame_times(seg, screen))
-                                 if f is not None]
+                fr = [f for f in (src.get(t) for t in sources.frame_times(seg, screen))
+                      if f is not None]
+                # the segment's edges can hold the next screen already
+                on = [f for f in fr if sources.shows(clf, f, screen)]
+                cache[screen] = on or fr
             return cache[screen]
         out = []
         try:
             for name in names:
-                img = None
-                for screen, keys in sources.sources_for(name):
+                img, label = None, FIELD_LABELS.get(name, name)
+                srcs = sources.sources_for(name)
+                for screen, keys in srcs:
+                    if any(k not in self.layout.regions for k in keys):
+                        continue                        # an older saved layout
                     fr = frames_of(screen)
                     if fr:
-                        img = sources.best_crop(fr, self.layout, screen, keys)
-                        break
-                label = FIELD_LABELS.get(name, name)
-                if img is None:                         # unknown region: the whole screen
+                        img, sharp = sources.best_crop(fr, self.layout, screen, keys)
+                        if sharp >= sources.EMPTY:
+                            break
+                        img = None                      # not on screen: try the next source
+                if img is None:                         # the whole screen instead
                     fr = frames_of("result")
                     if not fr:
                         continue
-                    img, label = crop(fr[-1], self.layout.main), "결과 화면"
+                    img = crop(fr[-1], self.layout.main)
+                    label = f"{label} · 녹화에 안 보여 결과 화면 전체" if srcs else "결과 화면"
                 out.append({"name": name, "label": label, "src": _jpeg_uri(img)})
         except (ValueError, OSError):
             return {"ok": False, "error": "녹화 파일을 열 수 없습니다. 파일이 옮겨졌는지 확인하세요."}
