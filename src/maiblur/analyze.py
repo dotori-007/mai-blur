@@ -66,6 +66,8 @@ class Analysis:
     games: list[list[SongRecord]]
     skipped: list[SongSegment] = field(default_factory=list)
     layout: str = "woorigame2"        # the screen layout it was read with
+    start_rating: dict[str, int] = field(default_factory=dict)  # rental name -> rating
+    # typed in before the rental's first song (the recording never shows it)
 
     @property
     def t0(self) -> datetime | None:
@@ -765,6 +767,8 @@ def save_analysis(a: Analysis, path: Path) -> None:
                          time=(lambda w: w.isoformat(sep=" ") if w else None)(_time(a, s)))
                     for s in a.skipped],
     }
+    if a.start_rating:
+        d["start_rating"] = dict(a.start_rating)
     d["checksum"] = _checksum(d)
     base.mkdir(parents=True, exist_ok=True)
     path.write_text(_dumps(d) + "\n", encoding="utf-8")
@@ -1011,4 +1015,9 @@ def load_analysis(path: Path) -> Analysis:
     lay = d.get("layout", "woorigame2")
     if not isinstance(lay, str) or not lay.strip():
         R.fail("layout", "화면 배치 이름(문자열)이어야 합니다")
-    return Analysis(inputs, games, skipped, lay)
+    start_rating = d.get("start_rating") or {}
+    if not isinstance(start_rating, dict) or not all(
+            isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            for k, v in start_rating.items()):
+        R.fail("start_rating", '{"대여 이름": 레이팅 정수} 형식이어야 합니다')
+    return Analysis(inputs, games, skipped, lay, dict(start_rating))
