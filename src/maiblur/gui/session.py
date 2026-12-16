@@ -241,7 +241,15 @@ class Session:
         return {"ok": True, "path": str(self.path), "games": len(a.games), "songs": len(songs),
                 "doubtful": sum(len(r.doubtful) for r in songs),
                 "doubtful_songs": sum(1 for r in songs if r.doubtful),
-                "skipped": len(a.skipped), "minutes": round(play / 60)}
+                "skipped": len(a.skipped), "minutes": round(play / 60),
+                "rentals": self._rentals()}
+
+    def _rentals(self) -> list[dict]:
+        """Rentals with their typed-in start rating and the last rating read on screen."""
+        return [{"name": r.name, "games": len(r.games), "songs": sum(map(len, r.games)),
+                 "start_rating": self.a.start_rating.get(r.name),
+                 "last_rating": rental_stats(r, None).rating}
+                for r in split_rentals(self.a)]
 
     def _rec_view(self, gi: int, si: int) -> dict:
         r = self.a.games[gi][si]
@@ -375,15 +383,9 @@ class Session:
     def export_info(self) -> dict:
         ff = render.find_ffmpeg()
         out = (self.path.parent / "output") if self.path else None
-        rentals = []
-        for r in (split_rentals(self.a) if self.a else []):
-            rentals.append({"name": r.name, "games": len(r.games),
-                            "songs": sum(map(len, r.games)),
-                            "start_rating": self.a.start_rating.get(r.name),
-                            "last_rating": rental_stats(r, None).rating})
         return {"ffmpeg": None if ff is None else str(ff), "out": str(out) if out else "",
                 "preset": DEFAULT_PRESET in blur.list_presets(),
-                "doubtful": self.summary().get("doubtful", 0), "rentals": rentals}
+                "doubtful": self.summary().get("doubtful", 0)}
 
     def set_start_rating(self, name: str, raw: str) -> dict:
         """The rating before the rental (typed in); empty clears it."""

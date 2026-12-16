@@ -96,6 +96,10 @@
           <div class="go">블러 영역 정하기 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
         </button>
       </div>
+      <div class="tile" style="margin-top:var(--gap)" id="rentals-tile" hidden>
+        <div class="label">대여 <small>시작 레이팅(대여 전)을 적으면 레이팅 상승을 그 값부터 셉니다. 비우면 첫 곡 결과부터.</small></div>
+        <div class="outs" id="rentals"></div>
+      </div>
       <div class="tile list" style="margin-top:var(--gap)" id="songs"></div>
     </section>
 
@@ -180,10 +184,6 @@
           <div class="label">만든 영상 보기</div>
           <div class="go" style="font-size:20px">폴더 열기</div>
         </button>
-      </div>
-      <div class="tile" style="margin-top:var(--gap)" id="rentals-tile" hidden>
-        <div class="label">대여 <small>시작 레이팅(대여 전)을 적으면 레이팅 상승을 그 값부터 셉니다. 비우면 첫 곡 결과부터.</small></div>
-        <div class="outs" id="rentals"></div>
       </div>
       <div class="tile" style="margin-top:var(--gap)" id="outs-tile" hidden>
         <div class="label">만든 파일</div>

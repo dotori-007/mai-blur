@@ -273,6 +273,7 @@ function setSummary(s) {
   tile.classList.toggle("blue", s.doubtful > 0);
   $("#doubt-note").textContent = s.doubtful ? `${s.doubtful_songs}곡에서 직접 확인해 주세요` : "모두 확실합니다";
   $("#to-blur-note").textContent = s.doubtful ? "확인하지 않은 값은 읽은 그대로 씁니다" : "값이 맞으면 다음으로";
+  showRentals(s.rentals || []);   // a fixed rating value changes "마지막 결과"
 }
 
 function songHTML(r) {
@@ -632,7 +633,6 @@ async function loadExport() {
   if (!S.outDir) S.outDir = r.out;
   $("#out-dir").textContent = S.outDir;
   $("#start-export").disabled = !r.ffmpeg;
-  showRentals(r.rentals || []);
 }
 function showRentals(list) {
   $("#rentals-tile").hidden = !list.length;
