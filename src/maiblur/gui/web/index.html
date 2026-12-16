@@ -96,6 +96,10 @@
           <div class="go">블러 영역 정하기 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></div>
         </button>
       </div>
+      <div class="tile" style="margin-top:var(--gap)" id="rentals-tile" hidden>
+        <div class="label">대여 <small>시작 레이팅(대여 전)을 적으면 레이팅 상승을 그 값부터 셉니다. 비우면 첫 곡 결과부터.</small></div>
+        <div class="outs" id="rentals"></div>
+      </div>
       <div class="tile list" style="margin-top:var(--gap)" id="songs"></div>
     </section>
 
@@ -143,11 +147,11 @@
     <section class="view" id="v-export">
       <div class="bento">
         <div class="tile c4">
-          <div class="label">만들 영상</div>
+          <div class="label">만들 영상 <small>(여러 개 고를 수 있음)</small></div>
           <div class="seg" role="group" aria-label="만들 영상">
-            <button data-mode="song" aria-pressed="false">곡별<small>곡마다 한 파일</small></button>
-            <button data-mode="game" aria-pressed="false">게임 단위<small>요약·챕터 포함</small></button>
-            <button data-mode="both" aria-pressed="true">둘 다<small>곡별 + 게임 단위</small></button>
+            <button data-mode="song" aria-pressed="true">곡별<small>곡마다 한 파일</small></button>
+            <button data-mode="game" aria-pressed="true">게임 단위<small>요약·챕터 포함</small></button>
+            <button data-mode="rental" aria-pressed="true">대여 전체<small>대여 한 번을 한 영상으로</small></button>
           </div>
         </div>
         <div class="tile c2">

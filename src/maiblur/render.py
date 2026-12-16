@@ -29,6 +29,9 @@ SLIDE_S = 0.8         # card slides left as the summary comes in
 CUT_AT = 2.2          # behind the card: jump to just before the next song
 END_FADE_S = 0.8      # the game video fades to black at its end
 SUMMARY_S = 5.0       # game summary at the end of a game video
+RENTAL_TITLE_S = 4.0  # rental video: opening card
+GAME_TITLE_S = 2.0    # rental video: 'GAME n' before each game
+RENTAL_SUMMARY_S = 8.0  # rental video: 오늘의 기록 at the end
 LEAD_S = 0.5          # kept before the intro
 RESULT_HOLD_S = 2.0   # result screen (score and rank in) before the card takes over
 AUDIO_FMT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
@@ -141,7 +144,8 @@ def plan_len(plan: OutputPlan) -> float:
 
 
 def plan_game(recs: list[SongRecord], inputs: list[InputFile], cards: list[Path | None],
-              summary: Path | None, labels: list[str]) -> OutputPlan:
+              summary: Path | None, labels: list[str],
+              summary_label: str = "오늘의 기록") -> OutputPlan:
     clips: list[Clip] = []
     chapters: list[Chapter] = []
     t = 0.0
@@ -152,16 +156,38 @@ def plan_game(recs: list[SongRecord], inputs: list[InputFile], cards: list[Path 
         chapters.append(Chapter(t, label))
         for c in plan_song(rec, inputs, card, nxt, summary if last else None).clips:
             if isinstance(c, CardClip) and c.summary is not None:
-                chapters.append(Chapter(t + T_OUT, "오늘의 기록"))
+                chapters.append(Chapter(t + T_OUT, summary_label))
                 shown = True
             elif isinstance(c, StillClip) and summary is not None and c.png == summary:
-                chapters.append(Chapter(t, "오늘의 기록"))
+                chapters.append(Chapter(t, summary_label))
                 shown = True
             clips.append(c)
             t += clip_len(c)
     if not shown:
-        chapters.append(Chapter(t, "오늘의 기록"))
+        chapters.append(Chapter(t, summary_label))
         clips.append(StillClip(summary, SUMMARY_S))
+    return OutputPlan(clips, chapters)
+
+
+def plan_rental(title: Path, game_titles: list[Path], games: list[OutputPlan],
+                summary: Path) -> OutputPlan:
+    """A rental's video: the title card, then for each game its GAME n card and the game's
+    own clips (unchanged, so their encoded pieces are shared with the game video), then
+    the rental summary.  Chapters: 'GAME n - <song>' and the games' own summary chapter."""
+    clips: list[Clip] = [StillClip(title, RENTAL_TITLE_S)]
+    chapters = [Chapter(0.0, "대여 기록")]
+    t = RENTAL_TITLE_S
+    for n, (card, g) in enumerate(zip(game_titles, games), 1):
+        clips.append(StillClip(card, GAME_TITLE_S))
+        t += GAME_TITLE_S
+        summary_at = len(g.chapters) - 1          # a game plan ends with its summary chapter
+        for i, c in enumerate(g.chapters):
+            label = c.label if i == summary_at else f"GAME {n} - {c.label}"
+            chapters.append(Chapter(t + c.start, label))
+        clips += g.clips
+        t += plan_len(g)
+    chapters.append(Chapter(t, "오늘의 기록"))
+    clips.append(StillClip(summary, RENTAL_SUMMARY_S))
     return OutputPlan(clips, chapters)
 
 

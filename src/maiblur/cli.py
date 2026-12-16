@@ -7,7 +7,7 @@ not given - every doubtful field is asked one by one (Enter keeps the read value
 still doubtful are marked "?" in the table and listed in the JSON's "doubtful".  The JSON is
 saved before the prompts and again after them (also on Ctrl-C); it may be edited by hand.
 
-``python -m maiblur render analysis.json [--mode song|game|both] [--preset 이름]
+``python -m maiblur render analysis.json [--mode song,game,rental] [--preset 이름]
 [--out 폴더] [--force]`` makes the blurred videos (see export.py).
 """
 from __future__ import annotations
@@ -380,10 +380,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="확실하지 않은 값을 묻지 않고 '?'로 표시만 함")
     an.add_argument("--refresh-songs", action="store_true", help="곡 목록을 새로 받기")
     sub.add_parser("gui", help="창 프로그램 열기 (pip install -e .[gui])")
-    rn = sub.add_parser("render", help="분석 결과로 블러 처리한 곡별/게임별 영상 만들기")
+    rn = sub.add_parser("render", help="분석 결과로 블러 처리한 곡별/게임별/대여별 영상 만들기")
     rn.add_argument("analysis", help="analyze가 만든 JSON")
-    rn.add_argument("--mode", choices=("song", "game", "both"), default="both",
-                    help="song: 곡마다 한 파일, game: 게임마다 한 파일 (기본 both)")
+    rn.add_argument("--mode", default="all",
+                    help="쉼표로 여럿: song(곡마다), game(게임마다), rental(대여 전체). "
+                         "both = song,game, all = 셋 다 (기본 all)")
     rn.add_argument("--preset", help=f"블러 프리셋 이름 (기본 '{DEFAULT_PRESET}')")
     rn.add_argument("--out", default="output", help="영상 저장 폴더 (기본 output)")
     rn.add_argument("--layout", default="woorigame2", help="화면 구성 (기본 woorigame2)")

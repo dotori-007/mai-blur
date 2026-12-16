@@ -71,6 +71,8 @@ class ScreenClassifier:
     TRANSITION_MIN = 0.9
     DARK_MAIN_V = 80        # median brightness of the main circle below which it counts as dark
     BAR_MIN = 0.5
+    TITLE_TEXT_MIN = 0.01   # white song title on the result bar: 0.036+ seen; the dark-blue
+                            # rainbow band on the screen after the result has none
     BUTTON_MIN = 0.4
     TIMER_MIN = 0.08        # white countdown digits cover ~0.15-0.22 of main.select_timer
     TABLE_HEADER_MIN = 0.5
@@ -103,7 +105,9 @@ class ScreenClassifier:
         f["main_v"] = float(np.median(chsv[..., 2][disc]))
         f["play_panel"] = _frac(self._hsv(frame, "sub.play_title_bar"), NAVY)
 
-        f["result_bar"] = _frac(self._hsv(frame, "main.result_title_bar"), NAVY)
+        bar = self._hsv(frame, "main.result_title_bar")
+        f["result_bar"] = _frac(bar, NAVY)
+        f["result_text"] = _frac(bar, WHITE)
         f["table_header"] = _frac(self._hsv(frame, "sub.result_table_header"), TABLE_BLUE)
         f["table_cells"] = _frac(self._hsv(frame, "sub.result_table_cells"), TABLE_CELL)
         f["intro_track"] = _frac(self._hsv(frame, "main.intro_track_bar"), WHITE)
@@ -138,7 +142,7 @@ class ScreenClassifier:
         if f["ring"] >= self.RING_MIN or (
                 f["play_panel"] >= self.BAR_MIN and f["main_v"] < self.DARK_MAIN_V):
             return ScreenKind.PLAY
-        if f["result_bar"] >= self.BAR_MIN or (
+        if (f["result_bar"] >= self.BAR_MIN and f["result_text"] >= self.TITLE_TEXT_MIN) or (
                 f["table_header"] >= self.TABLE_HEADER_MIN and f["table_cells"] >= self.TABLE_CELL_MIN):
             return ScreenKind.RESULT
         if f["intro_track"] >= self.BAR_MIN and f["intro_title"] >= self.BAR_MIN:

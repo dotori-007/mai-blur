@@ -202,6 +202,8 @@ button.tile:disabled { cursor: default; opacity: .4; }
 .path { font-family: var(--font-mono); font-size: 12.5px; margin-top: auto; padding: 10px 12px; background: var(--surface-2); border-radius: var(--radius-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .outs { display: flex; flex-direction: column; gap: 4px; overflow: auto; }
 .out { display: grid; grid-template-columns: 1fr auto auto; gap: 14px; align-items: center; padding: 9px 12px; border-radius: 10px; }
+.out.rental { grid-template-columns: 1fr 170px 150px; }
+.out.rental input { width: 100%; }
 .out:hover { background: var(--surface-2); }
 .ok-dot { width: 8px; height: 8px; border-radius: 50%; background: #16A34A; display: inline-block; margin-right: 8px; }
 .bad-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; margin-right: 8px; }

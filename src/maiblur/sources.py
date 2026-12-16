@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from .layout import Layout, Rect, crop
+from .screens import ScreenClassifier, ScreenKind
 from .readers import NO_OFFSET, main_offset
 from .segment import SongSegment
 
@@ -17,7 +18,9 @@ from .segment import SongSegment
 _TABLE = ("sub.result_table_header", "sub.result_table_grid")
 SOURCES: dict[str, list[tuple[str, tuple[str, ...]]]] = {
     "achievement": [("result", ("main.result_achievement",))],
-    "rating": [("result", ("main.result_rating",))],
+    # the main-screen panel comes in late and is often skipped; the side screen's
+    # name plate shows the same rating the whole time
+    "rating": [("result", ("main.result_rating",)), ("result", ("sub.rating_plate",))],
     "dx_score": [("result", ("main.result_dx",))],
     "combo": [("result", ("main.result_combo_badge",))],
     "fast": [("result", ("sub.result_fast", "sub.result_late"))],
@@ -36,6 +39,9 @@ SOURCES: dict[str, list[tuple[str, tuple[str, ...]]]] = {
 PAD = 0.35            # margin around the regions, fraction of their size
 MIN_H = 220           # crops are scaled up to at least this height (px)
 ANCHOR = {"intro": "main.intro_anchor", "result": "main.result_anchor"}
+RESULT_FRAMES = 8     # result frames to look through (players often skip the screen)
+EMPTY = 8.0           # crop sharpness below this = nothing legible (background, not shown yet)
+KEEP = 0.6            # prefer the latest frame at least this sharp (numbers count up first)
 
 
 def sources_for(name: str) -> list[tuple[str, tuple[str, ...]]]:
@@ -72,24 +78,37 @@ def field_crop(frame: np.ndarray, layout: Layout, screen: str, keys: tuple[str, 
 
 
 def frame_times(seg: SongSegment, screen: str, n: int = 6) -> list[float]:
-    """Candidate frames of a screen: the last result frames (the numbers count up first,
-    then stay; the very last one may already fade out), or the intro spread evenly."""
+    """Candidate frames of a screen: the last result frames, or the intro spread evenly.
+    The result panels (DX score, combo, rating) come in one after another and the player
+    often skips the screen early, so the last few frames alone may not show them."""
     if screen == "result":
         ts = seg.result_times or ([seg.result_start] if seg.result_start is not None else [])
-        return list(ts[-3:])
+        return list(ts[-RESULT_FRAMES:])
     ts = list(seg.intro_times)
     if len(ts) > n:
         ts = [ts[round(i * (len(ts) - 1) / (n - 1))] for i in range(n)]
     return ts
 
 
+def shows(clf: ScreenClassifier, frame: np.ndarray, screen: str) -> bool:
+    """The frame really is that screen (the segment's edges can hold the next one)."""
+    want = ScreenKind.TRACK_INTRO if screen == "intro" else ScreenKind.RESULT
+    return clf.classify(frame) == want
+
+
+def sharpness(img: np.ndarray) -> float:
+    return float(cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+
+
 def best_crop(frames: list[np.ndarray], layout: Layout, screen: str, keys: tuple[str, ...]
-              ) -> np.ndarray | None:
-    """The sharpest crop among the frames (screens fade in and out)."""
-    best, score = None, -1.0
-    for f in frames:
-        img = field_crop(f, layout, screen, keys)
-        s = cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
-        if s > score:
-            best, score = img, s
-    return best
+              ) -> tuple[np.ndarray | None, float]:
+    """(crop, sharpness): the latest crop nearly as sharp as the sharpest one - screens
+    fade in and out, panels come in late, numbers count up. Sharpness below EMPTY means
+    the value is not on screen in any of the frames."""
+    crops = [field_crop(f, layout, screen, keys) for f in frames]
+    if not crops:
+        return None, 0.0
+    scores = [sharpness(c) for c in crops]
+    top = max(scores)
+    i = max(i for i, s in enumerate(scores) if s >= KEEP * top)
+    return crops[i], scores[i]

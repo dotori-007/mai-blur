@@ -4,7 +4,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const api = () => window.pywebview.api;
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-const S = { paths: [], view: "rec", reached: { rec: true }, mode: "both", outDir: "" };
+const S = { paths: [], view: "rec", reached: { rec: true }, modes: ["song", "game", "rental"], outDir: "" };
 
 function toast(msg, ms = 3200) {
   const t = $("#toast");
@@ -273,6 +273,7 @@ function setSummary(s) {
   tile.classList.toggle("blue", s.doubtful > 0);
   $("#doubt-note").textContent = s.doubtful ? `${s.doubtful_songs}곡에서 직접 확인해 주세요` : "모두 확실합니다";
   $("#to-blur-note").textContent = s.doubtful ? "확인하지 않은 값은 읽은 그대로 씁니다" : "값이 맞으면 다음으로";
+  showRentals(s.rentals || []);   // a fixed rating value changes "마지막 결과"
 }
 
 function songHTML(r) {
@@ -633,9 +634,28 @@ async function loadExport() {
   $("#out-dir").textContent = S.outDir;
   $("#start-export").disabled = !r.ffmpeg;
 }
+function showRentals(list) {
+  $("#rentals-tile").hidden = !list.length;
+  $("#rentals").innerHTML = list.map((x, i) => `<div class="out rental">
+    <div><b>${esc(x.name)}</b> <span class="note">${x.games}게임 ${x.songs}곡</span></div>
+    <span class="field"><input inputmode="numeric" data-i="${i}" placeholder="시작 레이팅"
+      aria-label="${esc(x.name)} 시작 레이팅" value="${x.start_rating ?? ""}"></span>
+    <span class="note">${x.last_rating ? `마지막 결과 ${x.last_rating}` : "결과 레이팅 없음"}</span></div>`).join("");
+  $$("#rentals input").forEach((inp) => inp.addEventListener("change", async () => {
+    const x = list[+inp.dataset.i];
+    const r = await api().set_start_rating(x.name, inp.value);
+    if (!r.ok) { toast(r.error, 4000); inp.value = x.start_rating ?? ""; return; }
+    x.start_rating = r.start_rating;
+    inp.value = r.start_rating ?? "";
+    toast(r.start_rating ? `${x.name} 시작 레이팅 ${r.start_rating}` : `${x.name} 시작 레이팅을 지웠습니다`);
+  }));
+}
 $$(".seg button").forEach((b) => b.addEventListener("click", () => {
-  S.mode = b.dataset.mode;
-  $$(".seg button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+  const on = b.getAttribute("aria-pressed") !== "true";
+  const next = $$(".seg button").filter((x) => x === b ? on : x.getAttribute("aria-pressed") === "true");
+  if (!next.length) return toast("하나 이상 골라 주세요");
+  b.setAttribute("aria-pressed", String(on));
+  S.modes = next.map((x) => x.dataset.mode);
 }));
 $("#pick-out").onclick = async () => {
   const d = await api().pick_folder();
@@ -653,7 +673,7 @@ $("#open-out").onclick = async () => {
   if (!r.ok) toast("아직 만든 영상이 없습니다");
 };
 $("#start-export").onclick = async () => {
-  const r = await api().start_export(S.mode, S.outDir);
+  const r = await api().start_export(S.modes, S.outDir);
   if (!r.ok) return toast(r.error, 5000);
   $("#start-export").disabled = true;
   $("#cancel-export").hidden = false;

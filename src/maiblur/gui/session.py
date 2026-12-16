@@ -22,6 +22,7 @@ from ..analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, editable
                        set_field, track_of)
 from ..inputs import discover_inputs
 from ..layout import BUILTIN, PANELS, Layout, Rect, crop, list_layouts, load_layout, save_layout
+from ..rental import rental_stats, split_rentals
 
 VIDEO_EXT = (".mp4", ".mkv", ".mov")
 DEFAULT_PRESET = "기본"
@@ -240,7 +241,15 @@ class Session:
         return {"ok": True, "path": str(self.path), "games": len(a.games), "songs": len(songs),
                 "doubtful": sum(len(r.doubtful) for r in songs),
                 "doubtful_songs": sum(1 for r in songs if r.doubtful),
-                "skipped": len(a.skipped), "minutes": round(play / 60)}
+                "skipped": len(a.skipped), "minutes": round(play / 60),
+                "rentals": self._rentals()}
+
+    def _rentals(self) -> list[dict]:
+        """Rentals with their typed-in start rating and the last rating read on screen."""
+        return [{"name": r.name, "games": len(r.games), "songs": sum(map(len, r.games)),
+                 "start_rating": self.a.start_rating.get(r.name),
+                 "last_rating": rental_stats(r, None).rating}
+                for r in split_rentals(self.a)]
 
     def _rec_view(self, gi: int, si: int) -> dict:
         r = self.a.games[gi][si]
@@ -314,26 +323,37 @@ class Session:
         src = an.FrameSource(self.a.inputs)
         cache: dict[str, list] = {}
 
+        from ..screens import ScreenClassifier
+        clf = ScreenClassifier(self.layout)
+
         def frames_of(screen: str) -> list:
             if screen not in cache:
-                cache[screen] = [f for f in (src.get(t) for t in sources.frame_times(seg, screen))
-                                 if f is not None]
+                fr = [f for f in (src.get(t) for t in sources.frame_times(seg, screen))
+                      if f is not None]
+                # the segment's edges can hold the next screen already
+                on = [f for f in fr if sources.shows(clf, f, screen)]
+                cache[screen] = on or fr
             return cache[screen]
         out = []
         try:
             for name in names:
-                img = None
-                for screen, keys in sources.sources_for(name):
+                img, label = None, FIELD_LABELS.get(name, name)
+                srcs = sources.sources_for(name)
+                for screen, keys in srcs:
+                    if any(k not in self.layout.regions for k in keys):
+                        continue                        # an older saved layout
                     fr = frames_of(screen)
                     if fr:
-                        img = sources.best_crop(fr, self.layout, screen, keys)
-                        break
-                label = FIELD_LABELS.get(name, name)
-                if img is None:                         # unknown region: the whole screen
+                        img, sharp = sources.best_crop(fr, self.layout, screen, keys)
+                        if sharp >= sources.EMPTY:
+                            break
+                        img = None                      # not on screen: try the next source
+                if img is None:                         # the whole screen instead
                     fr = frames_of("result")
                     if not fr:
                         continue
-                    img, label = crop(fr[-1], self.layout.main), "결과 화면"
+                    img = crop(fr[-1], self.layout.main)
+                    label = f"{label} · 녹화에 안 보여 결과 화면 전체" if srcs else "결과 화면"
                 out.append({"name": name, "label": label, "src": _jpeg_uri(img)})
         except (ValueError, OSError):
             return {"ok": False, "error": "녹화 파일을 열 수 없습니다. 파일이 옮겨졌는지 확인하세요."}
@@ -367,7 +387,27 @@ class Session:
                 "preset": DEFAULT_PRESET in blur.list_presets(),
                 "doubtful": self.summary().get("doubtful", 0)}
 
-    def start_export(self, mode: str, out_dir: str) -> dict:
+    def set_start_rating(self, name: str, raw: str) -> dict:
+        """The rating before the rental (typed in); empty clears it."""
+        if self.a is None or name not in {r.name for r in split_rentals(self.a)}:
+            return {"ok": False, "error": f"없는 대여입니다: {name}"}
+        raw = (raw or "").strip()
+        if not raw:
+            self.a.start_rating.pop(name, None)
+        else:
+            if not raw.isdigit() or not 1000 <= int(raw) <= 17999:
+                return {"ok": False, "error": "레이팅은 1000~17999 사이 숫자로 적어 주세요."}
+            self.a.start_rating[name] = int(raw)
+        save_analysis(self.a, self.path)
+        return {"ok": True, "start_rating": self.a.start_rating.get(name)}
+
+    def start_export(self, modes: list[str] | str, out_dir: str) -> dict:
+        if not modes:
+            return {"ok": False, "error": "곡별 · 게임 단위 · 대여 전체 중 하나 이상 고르세요."}
+        try:
+            modes = export.parse_modes(modes)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
         ff = render.find_ffmpeg()
         if ff is None:
             return {"ok": False, "error": "FFmpeg가 없습니다. 'winget install Gyan.FFmpeg'로 "
@@ -388,7 +428,7 @@ class Session:
                     raise RuntimeError(CANCELLED)
                 job.frac = min(0.99, max(job.frac or 0.0, f))
             job.frac = 0.0
-            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, say,
+            files = export.export(self.a, self.layout, cfg, Path(out_dir), modes, ff, say,
                                   frac)
             if job.cancelled:
                 raise RuntimeError(CANCELLED)
