@@ -214,7 +214,9 @@ def card_html(rec: SongRecord, bg_uri: str | None, art_uri: str | None,
 
 
 def summary_html(recs: list[SongRecord], when: str, bg_uri: str | None,
-                 art_uris: list[str | None], transparent: bool = False) -> str:
+                 art_uris: list[str | None], transparent: bool = False,
+                 title: str | None = None) -> str:
+    """title: the heading (default 오늘의 N곡; a rental's game: GAME n 기록)."""
     ratings = [r.result.rating for r in recs if r.result.rating is not None]
     rating = ""
     if ratings:
@@ -243,9 +245,97 @@ def summary_html(recs: list[SongRecord], when: str, bg_uri: str | None,
 <div class="fr">{bg}{scrim}
 <div class="w A{many}">
   <div class="hd"><div><div class="when mut">{_e(when)}</div>
-    <div class="ttl D">오늘의 {len(recs)}곡</div></div>{rating}</div>
+    <div class="ttl D">{_e(title or f"오늘의 {len(recs)}곡")}</div></div>{rating}</div>
   <div class="rows">{''.join(rows)}</div>
 </div></div>"""
+
+
+# ---------------------------------------------------------------- rental cards
+
+RENTAL_CSS = """
+.ct{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;text-align:center}
+.ct .big{font-size:6.4cqw}
+.ct .sub{font-size:2.6cqw;margin-top:2cqw;color:#b9b2cc}
+.ct .gm{font-size:9cqw;letter-spacing:.3cqw}
+.R{position:absolute;left:7cqw;right:7cqw;top:50%;transform:translateY(-50%)}
+.R .hd{display:flex;align-items:flex-end}
+.R .when{font-size:1.6cqw}
+.R .ttl{font-size:3.4cqw;margin-top:.8cqw}
+.R .cnt{font-size:1.8cqw;margin-top:.8cqw}
+.R .rt{margin-left:auto;text-align:right}
+.R .rt .lab{font-size:1.5cqw}
+.R .rt .num{font-size:3.6cqw;margin-top:.5cqw}
+.R .rt .num span{font-size:2cqw;margin-left:1cqw}
+.R .hl{margin-top:2.6cqw;border-top:1px solid rgba(255,255,255,.3)}
+.R .row{display:flex;align-items:center;gap:2.2cqw;padding:1.5cqw 0;
+        border-bottom:1px solid rgba(255,255,255,.12)}
+.R .lab2{width:12cqw;flex:none;font-size:1.6cqw;color:#b9b2cc}
+.R .art{width:7cqw;flex:none}
+.R .nm{flex:1 1 0;min-width:0}
+.R .nm .t{font-weight:800;font-size:2.2cqw;white-space:nowrap;overflow:hidden;
+          text-overflow:ellipsis}
+.R .nm .d{font-weight:700;font-size:1.4cqw;margin-top:.4cqw}
+.R .val{font-size:3cqw;white-space:nowrap;text-align:right}
+.R .val small{display:block;font-size:1.8cqw;margin-top:.5cqw}
+.R .rk{display:flex;flex-wrap:wrap;gap:1.2cqw 3cqw;margin-top:2.4cqw;font-size:2.2cqw}
+.R .rk span b{color:#fff;margin-left:.8cqw}
+"""
+
+
+def _plain(body: str) -> str:
+    return (f'<!doctype html><meta charset="utf-8"><style>{_fonts_css()}{BASE_CSS}'
+            f'{RENTAL_CSS}</style><div class="fr">{body}</div>')
+
+
+def rental_title_html(day_text: str, n_games: int, n_songs: int) -> str:
+    """Opening card of a rental video: '2026.09.25 대여 기록' / '7게임 24곡'."""
+    return _plain(f'<div class="ct w"><div class="big D">{_e(day_text)} 대여 기록</div>'
+                  f'<div class="sub">{n_games}게임 {n_songs}곡</div></div>')
+
+
+def game_title_html(n: int) -> str:
+    """Card between the games of a rental video: 'GAME n'."""
+    return _plain(f'<div class="ct w"><div class="gm D">GAME {n}</div></div>')
+
+
+def _highlight(label: str, rec: SongRecord, art: str | None, value: str) -> str:
+    chart, colour = chart_text(rec)
+    img = f'<img class="art" src="{art}">' if art else '<div class="art"></div>'
+    return (f'<div class="row"><div class="lab2">{_e(label)}</div>{img}'
+            f'<div class="nm"><div class="t">{_e(rec.title or "곡명 미상")}</div>'
+            f'<div class="d" style="color:{colour}">{_e(chart)}</div></div>'
+            f'<div class="val D">{value}</div></div>')
+
+
+def rental_summary_html(stats, day_text: str, art_uris: list[str | None]) -> str:
+    """Last card of a rental video, 오늘의 기록.  stats: rental.RentalStats; art_uris: the
+    jackets of [best, top_gain] (None for none)."""
+    arts = list(art_uris) + [None, None]
+    rating = ""
+    if stats.rating is not None:
+        up = (f'<span class="up">+{stats.rating_gain}</span>'
+              if stats.rating_gain is not None and stats.rating_gain > 0 else "")
+        rating = (f'<div class="rt"><div class="lab mut">でらっくす RATING</div>'
+                  f'<div class="num D">{stats.rating}{up}</div></div>')
+    rows = []
+    if stats.best is not None:
+        b = stats.best.result
+        rows.append(_highlight("최고 달성률", stats.best, arts[0],
+                               f'{b.achievement:.4f}%<small class="rk">{_e(b.rank)}</small>'))
+    if stats.top_gain is not None:
+        rec, gain = stats.top_gain
+        rows.append(_highlight("최고 신기록", rec, arts[1],
+                               f'<span class="up">+{gain:.4f}%</span>'
+                               f'<small>{rec.result.achievement:.4f}%</small>'))
+    ranks = "".join(f'<span class="D rk">{_e(k)}<b>{n}</b></span>' for k, n in stats.ranks)
+    return _plain(f"""<div class="scrim"></div><div class="R w">
+  <div class="hd"><div><div class="when mut">{_e(day_text)}</div>
+    <div class="ttl D">오늘의 기록</div>
+    <div class="cnt mut">{stats.n_games}게임 {stats.n_songs}곡</div></div>{rating}</div>
+  <div class="hl">{''.join(rows)}</div>
+  <div class="rk">{ranks}</div>
+</div>""")
 
 
 # ---------------------------------------------------------------- rendering
