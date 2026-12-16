@@ -22,6 +22,7 @@ from ..analyze import (FIELD_LABELS, Analysis, _sorted_fields, analyze, editable
                        set_field, track_of)
 from ..inputs import discover_inputs
 from ..layout import BUILTIN, PANELS, Layout, Rect, crop, list_layouts, load_layout, save_layout
+from ..rental import rental_stats, split_rentals
 
 VIDEO_EXT = (".mp4", ".mkv", ".mov")
 DEFAULT_PRESET = "기본"
@@ -363,11 +364,37 @@ class Session:
     def export_info(self) -> dict:
         ff = render.find_ffmpeg()
         out = (self.path.parent / "output") if self.path else None
+        rentals = []
+        for r in (split_rentals(self.a) if self.a else []):
+            rentals.append({"name": r.name, "games": len(r.games),
+                            "songs": sum(map(len, r.games)),
+                            "start_rating": self.a.start_rating.get(r.name),
+                            "last_rating": rental_stats(r, None).rating})
         return {"ffmpeg": None if ff is None else str(ff), "out": str(out) if out else "",
                 "preset": DEFAULT_PRESET in blur.list_presets(),
-                "doubtful": self.summary().get("doubtful", 0)}
+                "doubtful": self.summary().get("doubtful", 0), "rentals": rentals}
 
-    def start_export(self, mode: str, out_dir: str) -> dict:
+    def set_start_rating(self, name: str, raw: str) -> dict:
+        """The rating before the rental (typed in); empty clears it."""
+        if self.a is None or name not in {r.name for r in split_rentals(self.a)}:
+            return {"ok": False, "error": f"없는 대여입니다: {name}"}
+        raw = (raw or "").strip()
+        if not raw:
+            self.a.start_rating.pop(name, None)
+        else:
+            if not raw.isdigit() or not 1000 <= int(raw) <= 17999:
+                return {"ok": False, "error": "레이팅은 1000~17999 사이 숫자로 적어 주세요."}
+            self.a.start_rating[name] = int(raw)
+        save_analysis(self.a, self.path)
+        return {"ok": True, "start_rating": self.a.start_rating.get(name)}
+
+    def start_export(self, modes: list[str] | str, out_dir: str) -> dict:
+        if not modes:
+            return {"ok": False, "error": "곡별 · 게임 단위 · 대여 전체 중 하나 이상 고르세요."}
+        try:
+            modes = export.parse_modes(modes)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
         ff = render.find_ffmpeg()
         if ff is None:
             return {"ok": False, "error": "FFmpeg가 없습니다. 'winget install Gyan.FFmpeg'로 "
@@ -388,7 +415,7 @@ class Session:
                     raise RuntimeError(CANCELLED)
                 job.frac = min(0.99, max(job.frac or 0.0, f))
             job.frac = 0.0
-            files = export.export(self.a, self.layout, cfg, Path(out_dir), mode, ff, say,
+            files = export.export(self.a, self.layout, cfg, Path(out_dir), modes, ff, say,
                                   frac)
             if job.cancelled:
                 raise RuntimeError(CANCELLED)
