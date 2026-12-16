@@ -64,7 +64,8 @@ def _unique_len(plans: list[render.OutputPlan]) -> float:
 def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: str,
            ffmpeg: Path, progress: Progress | None = None,
            fraction: Callable[[float], None] | None = None) -> list[Path]:
-    """Write the videos (and chapter files) into out_dir; returns the files written.
+    """Write the videos (and chapter files) into out_dir, one folder per game
+    (``20261116_0440_G1/``); returns the files written.
     fraction(0..1) follows the work: cards, then the seconds FFmpeg has encoded."""
     if mode not in MODES:
         raise ValueError(f"내보내기 방식은 {', '.join(MODES)} 중 하나입니다: {mode!r}")
@@ -132,11 +133,13 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                 frac(w_cards * (sum(map(len, a.games[:gi - 1])) + si + 1) / n_cards)
             stamp = a.wall(render.song_span(game[0])[0]) or datetime.now()
             base = stamp.strftime("%Y%m%d_%H%M")
+            game_dir = out_dir / f"{base}_G{gi}"    # one folder per game
+            game_dir.mkdir(parents=True, exist_ok=True)
             if mode in ("song", "both"):
                 for si, rec in enumerate(game):
                     name = render.safe_name(f"{base}_G{gi}_T{track_of(rec) or si + 1}_"
                                             f"{rec.title or '곡명미상'}")
-                    out = out_dir / f"{name}.mp4"
+                    out = game_dir / f"{name}.mp4"
                     say(f"곡 영상 {out.name}")
                     plan = render.plan_song(rec, a.inputs, card_pngs[si])
                     make(plan, out, song_s[gi - 1][si], tmpd)
@@ -148,7 +151,7 @@ def export(a: Analysis, layout: Layout, blur: BlurConfig, out_dir: Path, mode: s
                                            tmpd / f"g{gi}_summary.png", transparent=True)
                 plan = render.plan_game(game, a.inputs, card_pngs, summary,
                                         [song_label(r) for r in game])
-                out = out_dir / f"{base}_G{gi}_game.mp4"
+                out = game_dir / f"{base}_G{gi}_game.mp4"
                 say(f"게임 영상 {out.name}")
                 make(plan, out, game_s[gi - 1], tmpd)
                 chap = out.with_name(out.stem + "_chapters.txt")

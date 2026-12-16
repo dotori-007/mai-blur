@@ -92,6 +92,7 @@ flowchart LR
 | 둘 다 | 곡별과 게임 단위를 모두 만듭니다 (기본) |
 
 - 저장 폴더는 기본으로 녹화 폴더의 `output`이며 **변경**으로 바꿀 수 있습니다.
+- 게임마다 폴더가 따로 생깁니다 (예: `output/20261116_0440_G1/`). 그 게임의 곡 영상, 게임 영상, 챕터 파일이 함께 들어갑니다.
 - 만드는 중에는 진행 막대 옆 **X**로 멈출 수 있고, 다 만들면 **폴더 열기**로 결과를 봅니다.
 
 ---
@@ -101,7 +102,7 @@ flowchart LR
 | 내용 | 위치 |
 | :--- | :--- |
 | 분석 결과 | 녹화 폴더의 `analysis.json`, `analysis_assets/` |
-| 만든 영상 | 녹화 폴더의 `output/` (변경 가능) |
+| 만든 영상 | 녹화 폴더의 `output/게임별 폴더/` (변경 가능) |
 | 블러 영역 | `%LOCALAPPDATA%\maiblur\presets\` |
 | 화면 배치 | `%LOCALAPPDATA%\maiblur\layouts\` |
 | 곡 목록, 앨범 아트 | `%LOCALAPPDATA%\maiblur\cache\` |
