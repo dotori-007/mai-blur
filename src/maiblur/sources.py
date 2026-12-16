@@ -90,17 +90,10 @@ def frame_times(seg: SongSegment, screen: str, n: int = 6) -> list[float]:
     return ts
 
 
-SURE_BAR = 0.8        # navy on the result title bar: the classifier's 0.5 also passes the
-                      # rainbow on the screen after the result
-
-
 def shows(clf: ScreenClassifier, frame: np.ndarray, screen: str) -> bool:
     """The frame really is that screen (the segment's edges can hold the next one)."""
-    if screen == "intro":
-        return clf.classify(frame) == ScreenKind.TRACK_INTRO
-    f = clf.features(frame)
-    return f["result_bar"] >= SURE_BAR or (f["table_header"] >= clf.TABLE_HEADER_MIN
-                                           and f["table_cells"] >= clf.TABLE_CELL_MIN)
+    want = ScreenKind.TRACK_INTRO if screen == "intro" else ScreenKind.RESULT
+    return clf.classify(frame) == want
 
 
 def sharpness(img: np.ndarray) -> float:
